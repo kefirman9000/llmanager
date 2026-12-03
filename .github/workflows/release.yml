@@ -1,12 +1,15 @@
 name: Release
 
-# Push a tag like v1.5.1 to publish a release. The app checks
-# github.com/kefirman9000/llmanager/releases/latest for updates and
-# downloads LocalAICodingManager.exe (checked against the .sha256 file).
+# Publishes a release when the version in main.go (var appVersion = "x.y.z")
+# changes on main, or when a v* tag is pushed, or by hand from the Actions tab.
+# The app checks github.com/kefirman9000/llmanager/releases/latest for updates
+# and downloads LocalAICodingManager.exe (checked against the .sha256 file).
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,26 +19,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Test
-        run: go test ./...
-      - name: Build Windows exe
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
-            -ldflags "-H windowsgui -s -w -X main.appVersion=${VERSION}" \
-            -o LocalAICodingManager.exe .
-          sha256sum LocalAICodingManager.exe > LocalAICodingManager.exe.sha256
-      - name: Release notes from CHANGELOG.md
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          awk -v v="## ${VERSION}" 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
-          if [ ! -s notes.md ]; then echo "Version ${VERSION}" > notes.md; fi
-      - name: Publish
+      - name: Work out the version
+        id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" LocalAICodingManager.exe LocalAICodingManager.exe.sha256 \
-            --title "Local AI Coding Manager ${GITHUB_REF_NAME}" --notes-file notes.md
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(sed -n 's/^var appVersion = "\(.*\)"/\1/p' main.go)
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-go@v5
+        if: steps.v.outputs.skip != 'true'
+        with:
+          go-version-file: go.mod
+      - name: Test
+        if: steps.v.outputs.skip != 'true'
+        run: go test ./...
+      - name: Build Windows exe
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-H windowsgui -s -w -X main.appVersion=${{ steps.v.outputs.version }}" \
+            -o LocalAICodingManager.exe .
+          sha256sum LocalAICodingManager.exe > LocalAICodingManager.exe.sha256
+      - name: Release notes from CHANGELOG.md
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          awk -v v="## ${{ steps.v.outputs.version }}" 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "Version ${{ steps.v.outputs.version }}" > notes.md; fi
+      - name: Publish
+        if: steps.v.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.v.outputs.version }}" LocalAICodingManager.exe LocalAICodingManager.exe.sha256 \
+            --target "$GITHUB_SHA" --title "Local AI Coding Manager v${{ steps.v.outputs.version }}" --notes-file notes.md

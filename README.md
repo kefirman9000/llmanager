@@ -33,16 +33,14 @@ in and restarts. Your projects, chats and settings are kept, and the previous ve
 
 ### Publishing a release
 
-1. Add a section for the new version to `CHANGELOG.md` (`## 1.5.1`, then the notes).
-2. Commit, then tag and push:
+1. Change the version in `main.go` (`var appVersion = "1.5.1"`).
+2. Add a section for it to `CHANGELOG.md` (`## 1.5.1`, then the notes).
+3. Commit and push to `main`.
 
-   ```
-   git tag v1.5.1
-   git push origin main v1.5.1
-   ```
-
-The **Release** workflow tests, builds `LocalAICodingManager.exe` with the version from the tag, and
-publishes it with its checksum and the changelog notes. Every copy of the app then offers the update.
+The **Release** workflow sees the new version, runs the tests, builds `LocalAICodingManager.exe`,
+and publishes release `v1.5.1` with the exe, its checksum and the changelog notes. Every copy of the
+app then offers the update. Pushes that don't change the version don't make a release. You can also
+push a `v*` tag, or run the workflow by hand from the Actions tab.
 
 ## Building
 
