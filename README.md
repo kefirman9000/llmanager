@@ -1,0 +1,64 @@
+# Local AI Coding Manager (llmanager)
+
+A Windows desktop app that sets up, runs and manages a local AI coding assistant on top of
+[Ollama](https://ollama.com). Everything runs on your own computer: no account, no cloud.
+
+**Download:** get `LocalAICodingManager.exe` from the [latest release](https://github.com/kefirman9000/llmanager/releases/latest),
+double-click it and press **Set everything up for me**. After that the app keeps itself up to date.
+
+## What it does
+
+- **One-click setup**: installs Ollama, picks a model that fits your PC, downloads it, and sets a large enough working memory.
+- **Chat**: a chat window like Claude or ChatGPT on your local model, with **live thinking** for reasoning models (marked 🧠): "Thinking… 7s", then "Thought for 12s" you can open.
+- **Code (built-in assistant)**: works on a project folder. It reads, searches, edits, creates, moves and deletes files, and runs commands. Changes and commands wait for your OK (or let it work freely).
+  - **Code map** of your functions and classes, so it finds the right place quickly.
+  - **Auto-check**: after it changes files, quick offline checks (Python, JavaScript, TypeScript, Go, shell, JSON, scripts inside web pages) plus opening changed pages in a hidden browser. Errors go straight back to the assistant to fix.
+  - **Plan first**, **project notes** (and AGENTS.md), **Esc** to stop, a working-memory meter, and automatic shortening of old output so long sessions keep working.
+- **Workspace**: file panel, file viewer and editor, and a live preview for web pages. Pages in the preview report their errors, with an **Ask the assistant to fix this** button.
+- **Undo everything**: the whole project is snapshotted before each request, so Undo also reverts what commands changed.
+- **Contained projects**: temp files, caches and "global" installs go into a hidden `.sandbox` folder in the project; Python packages go into the project's own `.venv`; commands that reach outside the folder ask first. **Locked** mode refuses them and, on Windows, stops commands writing anywhere outside the project.
+- **No runaway programs**: every command runs in its own Windows job; anything it starts is stopped with it.
+- **Safety guard**: dangerous commands are never run; risky ones always ask. Password and key files are hidden from the assistant. Protected files per project.
+- **Run button**, **Activity log**, **saved sessions**, **Storage** page with cleanup.
+- **Test bench**: run your models through the same coding jobs and get a score table, with each job's files and a "Try it" preview.
+- **Models** rated for your hardware, **Health** checks with one-click fixes, **Fast memory** (flash attention + 8-bit cache), **Offline mode**, tray icon, and OpenCode as an alternative.
+
+## Updates
+
+The app checks this repository's latest release when it starts and twice a day (turn it off under
+Settings → Updates; it never checks in offline mode). **Update now** downloads the new
+`LocalAICodingManager.exe`, checks it against the `.sha256` file published with the release, swaps it
+in and restarts. Your projects, chats and settings are kept, and the previous version is kept as
+`.old` until the next start.
+
+### Publishing a release
+
+1. Add a section for the new version to `CHANGELOG.md` (`## 1.5.1`, then the notes).
+2. Commit, then tag and push:
+
+   ```
+   git tag v1.5.1
+   git push origin main v1.5.1
+   ```
+
+The **Release** workflow tests, builds `LocalAICodingManager.exe` with the version from the tag, and
+publishes it with its checksum and the changelog notes. Every copy of the app then offers the update.
+
+## Building
+
+Requires Go 1.24+. Standard library only.
+
+```
+build.bat     (on Windows)
+./build.sh    (on Linux/macOS, cross-compiles the Windows exe)
+go test ./...
+```
+
+To work on the UI from Linux, run `go run . --no-window` with Ollama (or a stand-in) on port 11434 and
+open http://127.0.0.1:47821/.
+
+## How it works
+
+- Single Go executable, UI embedded as HTML and shown in a chromeless Microsoft Edge app window, served on `127.0.0.1` with a per-session token and Host-header check.
+- Settings and data live in `%LOCALAPPDATA%\LocalAICodingManager`; when installed, the app lives in `%LOCALAPPDATA%\Programs\LocalAICodingManager`.
+- OpenCode is connected to Ollama through `OPENCODE_CONFIG_CONTENT`; your own `opencode.json` is never modified.

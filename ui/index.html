@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="aicm-token" content="__AICM_TOKEN__">
+<title>Local AI Coding Manager</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="side">
+    <div class="brand">
+      <img src="icon.png" alt="">
+      <div>
+        <div class="brand-name">AI Coding</div>
+        <div class="brand-sub">Manager</div>
+      </div>
+    </div>
+    <button class="nav active" data-page="home"><span class="ni">⌂</span>Home</button>
+    <button class="nav" data-page="chat"><span class="ni">✦</span>Chat</button>
+    <button class="nav" data-page="code"><span class="ni">⌘</span>Code</button>
+    <button class="nav" data-page="projects"><span class="ni">▤</span>Projects</button>
+    <button class="nav" data-page="models"><span class="ni">◈</span>Models</button>
+    <button class="nav" data-page="bench"><span class="ni">⚗</span>Test bench</button>
+    <button class="nav" data-page="health"><span class="ni">♥</span>Health<span class="nav-dot" id="healthDot" hidden></span></button>
+    <button class="nav" data-page="storage"><span class="ni">▦</span>Storage</button>
+    <button class="nav" data-page="settings"><span class="ni">⚙</span>Settings</button>
+    <button class="nav" data-page="activity"><span class="ni">≡</span>App log</button>
+    <div class="side-foot">
+      <div class="net-box" id="netBox"></div>
+      <div class="engine-pill" id="enginePill"><span class="dot"></span><span class="txt">Checking…</span></div>
+    </div>
+  </nav>
+  <main id="main">
+    <section class="page" id="page-home"></section>
+    <section class="page wide" id="page-chat" hidden></section>
+    <section class="page wide" id="page-code" hidden></section>
+    <section class="page" id="page-projects" hidden></section>
+    <section class="page" id="page-models" hidden></section>
+    <section class="page" id="page-bench" hidden></section>
+    <section class="page" id="page-health" hidden></section>
+    <section class="page" id="page-storage" hidden></section>
+    <section class="page" id="page-settings" hidden></section>
+    <section class="page" id="page-activity" hidden></section>
+  </main>
+</div>
+<div class="jobs" id="jobs"></div>
+<div class="toasts" id="toasts"></div>
+<div class="modal-back" id="modal" hidden><div class="modal" id="modalBox"></div></div>
+<script src="app.js"></script>
+</body>
+</html>

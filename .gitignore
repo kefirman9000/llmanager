@@ -1,0 +1,11 @@
+# Build output (published as GitHub Releases instead)
+*.exe
+*.exe.sha256
+*.exe~
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Project sandboxes created when testing
+.sandbox/

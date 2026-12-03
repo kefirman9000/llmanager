@@ -1,0 +1,426 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- built-in chat (talks straight to Ollama) ----------
+
+type ChatMessage struct {
+	Role     string   `json:"role"`
+	Content  string   `json:"content"`
+	Thinking string   `json:"thinking,omitempty"`
+	ThinkMs  int64    `json:"thinkMs,omitempty"` // how long it thought, for "Thought for 12s"
+	Files    []string `json:"files,omitempty"`   // names of attached files, for display
+}
+
+type Chat struct {
+	ID       string        `json:"id"`
+	Title    string        `json:"title"`
+	Model    string        `json:"model"`
+	Updated  time.Time     `json:"updated"`
+	Messages []ChatMessage `json:"messages,omitempty"`
+}
+
+var chatIDRe = regexp.MustCompile(`^[a-f0-9]{8,32}$`)
+
+func (a *App) chatDir() string { return filepath.Join(a.dataDir, "chats") }
+
+func (a *App) listChats() []Chat {
+	out := []Chat{}
+	entries, _ := os.ReadDir(a.chatDir())
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(a.chatDir(), e.Name()))
+		if err != nil {
+			continue
+		}
+		var c Chat
+		if json.Unmarshal(b, &c) == nil {
+			c.Messages = nil
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+	return out
+}
+
+func (a *App) getChat(id string) (*Chat, error) {
+	if !chatIDRe.MatchString(id) {
+		return nil, errors.New("bad chat id")
+	}
+	b, err := os.ReadFile(filepath.Join(a.chatDir(), id+".json"))
+	if err != nil {
+		return nil, errors.New("chat not found")
+	}
+	var c Chat
+	return &c, json.Unmarshal(b, &c)
+}
+
+func (a *App) saveChat(c *Chat) error {
+	if c.ID == "" {
+		c.ID = newToken()
+	}
+	if !chatIDRe.MatchString(c.ID) {
+		return errors.New("bad chat id")
+	}
+	if c.Title == "" {
+		for _, m := range c.Messages {
+			if m.Role == "user" {
+				t := strings.Join(strings.Fields(m.Content), " ")
+				if r := []rune(t); len(r) > 60 {
+					t = string(r[:60]) + "…"
+				}
+				c.Title = t
+				break
+			}
+		}
+	}
+	c.Updated = time.Now()
+	_ = os.MkdirAll(a.chatDir(), 0o755)
+	b, _ := json.Marshal(c)
+	return os.WriteFile(filepath.Join(a.chatDir(), c.ID+".json"), b, 0o600)
+}
+
+func (a *App) deleteChat(id string) error {
+	if !chatIDRe.MatchString(id) {
+		return errors.New("bad chat id")
+	}
+	return os.Remove(filepath.Join(a.chatDir(), id+".json"))
+}
+
+const chatSystemPrompt = "You are a helpful assistant running locally on the user's own computer. " +
+	"You are especially good at programming: explain clearly, keep answers focused, and put code in fenced code blocks with the language name."
+
+// handleChatStream relays Ollama's streaming /api/chat to the page as NDJSON.
+func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	var req struct {
+		Model    string        `json:"model"`
+		Messages []ChatMessage `json:"messages"`
+		Think    *bool         `json:"think"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
+		http.Error(w, "bad request", 400)
+		return
+	}
+	msgs := []map[string]string{{"role": "system", "content": chatSystemPrompt}}
+	for _, m := range req.Messages {
+		if (m.Role == "user" || m.Role == "assistant") && strings.TrimSpace(m.Content) != "" {
+			msgs = append(msgs, map[string]string{"role": m.Role, "content": m.Content})
+		}
+	}
+	body := map[string]any{"model": req.Model, "messages": msgs, "stream": true}
+	if req.Think != nil && (!*req.Think || a.modelCan(req.Model, "thinking")) {
+		body["think"] = *req.Think
+	}
+	if n := a.cfg.get().ContextLength; n > 0 {
+		body["options"] = map[string]any{"num_ctx": n}
+	}
+	b, _ := json.Marshal(body)
+	up, _ := http.NewRequestWithContext(r.Context(), "POST", a.ollama.base+"/api/chat", bytes.NewReader(b))
+	up.Header.Set("Content-Type", "application/json")
+	resp, err := a.ollama.hc.Do(up)
+	if err != nil {
+		writeNDJSONError(w, "The AI engine isn't running. Start it from the Health page.")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		e := apiError(resp)
+		// Models without reasoning support reject the think flag; retry once without it.
+		if req.Think != nil && strings.Contains(strings.ToLower(e.Error()), "think") {
+			delete(body, "think")
+			b, _ = json.Marshal(body)
+			up2, _ := http.NewRequestWithContext(r.Context(), "POST", a.ollama.base+"/api/chat", bytes.NewReader(b))
+			up2.Header.Set("Content-Type", "application/json")
+			if resp2, err2 := a.ollama.hc.Do(up2); err2 == nil && resp2.StatusCode == 200 {
+				defer resp2.Body.Close()
+				relayStream(w, resp2)
+				return
+			}
+		}
+		writeNDJSONError(w, e.Error())
+		return
+	}
+	relayStream(w, resp)
+}
+
+// relayStream passes Ollama's stream on to the page. Reasoning that a model
+// writes inline as <think>…</think> is moved to the "thinking" field, so the
+// page can show it as live thinking instead of as part of the answer.
+func relayStream(w http.ResponseWriter, resp *http.Response) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	fl, _ := w.(http.Flusher)
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var split thinkSplitter
+	for sc.Scan() {
+		line := sc.Bytes()
+		var chunk map[string]any
+		if json.Unmarshal(line, &chunk) == nil {
+			if m, ok := chunk["message"].(map[string]any); ok {
+				c, _ := m["content"].(string)
+				t, _ := m["thinking"].(string)
+				nc, nt := split.Feed(c)
+				if done, _ := chunk["done"].(bool); done {
+					fc, ft := split.Flush()
+					nc, nt = nc+fc, nt+ft
+				}
+				if nc != c || nt != "" {
+					m["content"], m["thinking"] = nc, t+nt
+					if b, err := json.Marshal(chunk); err == nil {
+						line = b
+					}
+				}
+			}
+		}
+		_, _ = w.Write(append(line, '\n'))
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+}
+
+func writeNDJSONError(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	b, _ := json.Marshal(map[string]string{"error": msg})
+	_, _ = w.Write(append(b, '\n'))
+}
+
+// ---------- OpenCode's graphical interface (`opencode web`) ----------
+
+type webSession struct {
+	port   int
+	cmd    *exec.Cmd
+	dir    string
+	exited chan struct{}
+}
+
+var (
+	webMu       sync.Mutex
+	webSessions = map[string]*webSession{} // key: project folder
+)
+
+// opencodeConfig builds the provider config OpenCode needs to use Ollama.
+// It's passed via OPENCODE_CONFIG_CONTENT (the same way `ollama launch`
+// does it), so the user's own opencode.json is never touched.
+func (a *App) opencodeConfig(model string) string {
+	ctx := a.cfg.get().ContextLength
+	if ctx == 0 {
+		fmt.Sscan(getUserEnv("OLLAMA_CONTEXT_LENGTH"), &ctx)
+	}
+	if ctx == 0 {
+		ctx = 32768
+	}
+	models := map[string]any{}
+	add := func(name string) {
+		title := name
+		if c := catalogEntry(name); c != nil {
+			title = c.Title
+		}
+		models[name] = map[string]any{"name": title + " (local)", "limit": map[string]int{"context": ctx, "output": 8192}}
+	}
+	if ms, err := a.ollama.Models(); err == nil {
+		for _, m := range ms {
+			add(m.Name)
+		}
+	}
+	add(model)
+	cfg := map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"provider": map[string]any{
+			"ollama": map[string]any{
+				"npm":     "@ai-sdk/openai-compatible",
+				"name":    "Ollama (this computer)",
+				"options": map[string]any{"baseURL": a.ollama.base + "/v1"},
+				"models":  models,
+			},
+		},
+		"model":       "ollama/" + model,
+		"small_model": "ollama/" + model,
+		"share":       "disabled",
+	}
+	if a.cfg.get().Offline {
+		cfg["autoupdate"] = false
+	}
+	b, _ := json.Marshal(cfg)
+	return string(b)
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+func waitForPort(port int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 500*time.Millisecond); err == nil {
+			c.Close()
+			return true
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	return false
+}
+
+func closed(c chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+var errNeedsOpenCode = errors.New("needs-opencode")
+
+// launchWeb starts OpenCode's web UI in the project folder and opens it in
+// an app window. Re-uses a running server for the same folder.
+func (a *App) launchWeb(dir, model, title string) error {
+	if a.cfg.get().Offline {
+		return errors.New("OpenCode's window loads its interface from the internet, so it can't run in offline mode. Use the built-in assistant (Code page) or the Terminal option")
+	}
+	oc := findOpenCode()
+	if oc == "" {
+		return errNeedsOpenCode
+	}
+	key := strings.ToLower(filepath.Clean(dir))
+	webMu.Lock()
+	s := webSessions[key]
+	webMu.Unlock()
+	if s != nil && !closed(s.exited) && waitForPort(s.port, time.Second) {
+		return openAppWindow(fmt.Sprintf("http://127.0.0.1:%d/", s.port), filepath.Join(a.dataDir, "opencode-window"))
+	}
+	// `opencode serve` runs headless; if it serves the web UI we show it in
+	// our own app window. Otherwise fall back to `opencode web`, which opens
+	// the default browser by itself.
+	start := func(sub string) (*webSession, error) {
+		port, err := freePort()
+		if err != nil {
+			return nil, err
+		}
+		cmd := hiddenCmd(oc, sub, "--port", fmt.Sprint(port), "--hostname", "127.0.0.1")
+		cmd.Dir = dir
+		cmd.Env = append(a.engineEnv(), "OPENCODE_CONFIG_CONTENT="+a.opencodeConfig(model))
+		logPath := filepath.Join(a.dataDir, "opencode.log")
+		lf, lerr := os.Create(logPath)
+		if lerr == nil {
+			cmd.Stdout, cmd.Stderr = lf, lf
+		}
+		if err := cmd.Start(); err != nil {
+			if lf != nil {
+				lf.Close()
+			}
+			return nil, fmt.Errorf("couldn't start OpenCode (%s): %w", oc, err)
+		}
+		s := &webSession{port: port, cmd: cmd, dir: dir, exited: make(chan struct{})}
+		webMu.Lock()
+		webSessions[key] = s
+		webMu.Unlock()
+		go func() {
+			_ = cmd.Wait()
+			if lf != nil {
+				lf.Close()
+			}
+			close(s.exited)
+			webMu.Lock()
+			if webSessions[key] == s {
+				delete(webSessions, key)
+			}
+			webMu.Unlock()
+		}()
+		ok := make(chan bool, 1)
+		go func() { ok <- waitForPort(port, 60*time.Second) }()
+		select {
+		case good := <-ok:
+			if good {
+				return s, nil
+			}
+			_ = killTree(cmd.Process.Pid)
+			return nil, fmt.Errorf("OpenCode didn't start within a minute.%s", logTail(logPath))
+		case <-s.exited:
+			return nil, fmt.Errorf("OpenCode closed right after starting.%s", logTail(logPath))
+		}
+	}
+	s, err := start("serve")
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/", s.port)
+	if servesHTML(url) {
+		a.jobs.log("ok", "Opened OpenCode (%s) in %s with %s", title, dir, model)
+		return openAppWindow(url, filepath.Join(a.dataDir, "opencode-window"))
+	}
+	_ = killTree(s.cmd.Process.Pid)
+	if _, err := start("web"); err != nil {
+		return err
+	}
+	a.jobs.log("ok", "Opened OpenCode (%s) in your browser, in %s with %s", title, dir, model)
+	return nil
+}
+
+func logTail(path string) string {
+	time.Sleep(300 * time.Millisecond)
+	b, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(b)) == 0 {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(string(b), "\r", "")), "\n")
+	if len(lines) > 6 {
+		lines = lines[len(lines)-6:]
+	}
+	return "\nOpenCode said:\n" + strings.Join(lines, "\n")
+}
+
+func servesHTML(url string) bool {
+	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := c.Get(url)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == 200 && strings.Contains(resp.Header.Get("Content-Type"), "text/html")
+}
+
+func stopWebSessions() {
+	webMu.Lock()
+	defer webMu.Unlock()
+	for k, s := range webSessions {
+		if s.cmd.Process != nil {
+			_ = killTree(s.cmd.Process.Pid)
+		}
+		delete(webSessions, k)
+	}
+}
+
+func webSessionCount() int {
+	webMu.Lock()
+	defer webMu.Unlock()
+	return len(webSessions)
+}

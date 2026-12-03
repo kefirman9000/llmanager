@@ -1,0 +1,2136 @@
+"use strict";
+const TOKEN = document.querySelector('meta[name="aicm-token"]').content;
+let S = null;            // latest status
+let JOBS = [];           // latest jobs
+let page = "home";
+let lastHash = "";
+const ui = { project: localStorage.getItem("proj") || "", model: "", testResults: {}, showAddPath: false, ctxChoice: null, dismissInstall: false };
+try { ui.dismissInstall = sessionStorage.getItem("dismissInstall") === "1"; } catch (e) {}
+
+// ---------- helpers ----------
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const gb = (n) => (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + " GB";
+
+async function api(path, body) {
+  const opt = { headers: { "X-AICM-Token": TOKEN } };
+  if (body !== undefined) {
+    opt.method = "POST";
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "Something went wrong");
+  return j;
+}
+
+async function act(action, extra = {}, okMsg) {
+  try {
+    const r = await api("/api/action", { action, ...extra });
+    if (okMsg) toast(okMsg);
+    refreshSoon();
+    return r;
+  } catch (e) {
+    if (/no folder chosen/i.test(e.message)) return null;
+    if (action === "launch" || action === "install-opencode" || e.message.length > 140) {
+      modal(`<h2>Couldn't do that</h2><pre class="mono" style="white-space:pre-wrap;background:var(--panel-2);padding:10px;border-radius:8px;max-height:260px;overflow:auto">${esc(e.message)}</pre>
+        <div class="actions"><button class="btn" id="mDiag">Copy details for help</button><button class="btn primary" data-close>OK</button></div>`, () => { $("#mDiag").onclick = copyDiagnostics; });
+    } else toast(e.message, true);
+    return null;
+  }
+}
+
+function toast(msg, isErr) {
+  const t = document.createElement("div");
+  t.className = "toast" + (isErr ? " error" : "");
+  t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), isErr ? 7000 : 3500);
+}
+
+function modal(html, onMount) {
+  $("#modalBox").innerHTML = html;
+  $("#modal").hidden = false;
+  const close = () => ($("#modal").hidden = true);
+  $("#modalBox").querySelectorAll("[data-close]").forEach((b) => (b.onclick = close));
+  onMount && onMount(close);
+  const first = $("#modalBox input");
+  first && first.focus();
+}
+
+function confirmBox(title, text, okLabel, danger) {
+  return new Promise((res) => {
+    modal(`<h2>${esc(title)}</h2><p>${esc(text)}</p>
+      <div class="actions"><button class="btn" data-close>Cancel</button>
+      <button class="btn ${danger ? "danger" : "primary"}" id="mOk">${esc(okLabel)}</button></div>`, (close) => {
+      $("#mOk").onclick = () => { close(); res(true); };
+      $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => res(false)));
+    });
+  });
+}
+
+function promptBox(title, text, placeholder, okLabel, value) {
+  return new Promise((res) => {
+    modal(`<h2>${esc(title)}</h2><p>${esc(text)}</p>
+      <input type="text" id="mIn" placeholder="${esc(placeholder)}" value="${esc(value || "")}" style="width:100%">
+      <div class="actions"><button class="btn" data-close>Cancel</button>
+      <button class="btn primary" id="mOk">${esc(okLabel)}</button></div>`, (close) => {
+      const go = () => { const v = $("#mIn").value.trim(); if (!v) return; close(); res(v); };
+      $("#mOk").onclick = go;
+      $("#mIn").onkeydown = (e) => { if (e.key === "Enter") go(); };
+      $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => res(null)));
+    });
+  });
+}
+
+function jobFor(kind, key) { return JOBS.find((j) => j.kind === kind && (key === undefined || j.key === key) && j.status === "running"); }
+
+function bar(p) {
+  const indet = p < 0 || p === undefined;
+  return `<div class="bar ${indet ? "indet" : ""}"><i style="width:${indet ? 35 : Math.round(p * 100)}%"></i></div>`;
+}
+
+const ctxLabel = (n) => (n ? Math.round(n / 1024) + "k" : "default");
+const colors = ["#5560e0", "#14a89a", "#d9622b", "#9b4fd5", "#2b8ad9", "#c23d74", "#3c9d4a", "#b8860b"];
+const projColor = (s) => colors[[...s].reduce((a, c) => a + c.charCodeAt(0), 0) % colors.length];
+
+// ---------- navigation ----------
+document.querySelectorAll(".nav").forEach((b) => (b.onclick = () => go(b.dataset.page)));
+function go(p) {
+  page = p;
+  document.querySelectorAll(".nav").forEach((b) => b.classList.toggle("active", b.dataset.page === p));
+  document.querySelectorAll(".page").forEach((s) => (s.hidden = s.id !== "page-" + p));
+  $("#main").classList.toggle("chatmode", p === "chat" || p === "code");
+  if (p === "chat") return renderChat($("#page-chat"));
+  if (p === "code") return renderCode($("#page-code"));
+  render(true);
+  $("#main").scrollTop = 0;
+}
+
+// ---------- polling ----------
+let refreshTimer = null;
+async function refresh() {
+  clearTimeout(refreshTimer);
+  try {
+    S = await api("/api/status");
+    if (S.notice && S.notice.kind === "risky" && !ui.noticeShown) {
+      ui.noticeShown = true;
+      api("/api/action", { action: "clear-pending", notice: true }).catch(() => {});
+      confirmRiskyFolder(S.notice.reason, S.notice.path).then(() => (ui.noticeShown = false));
+    }
+    if (S.pendingOpen) {
+      ui.project = S.pendingOpen; localStorage.setItem("proj", ui.project);
+      api("/api/action", { action: "clear-pending" }).catch(() => {});
+      if (S.pendingPage === "code") { code.project = S.pendingOpen; go("code"); }
+      else {
+        if (page !== "home") go("home");
+        if (S.ready) toast("Project added. Press Start coding when you're ready.");
+      }
+    }
+    render(false);
+  } catch (e) {
+    $("#enginePill .txt").textContent = "App not responding";
+  }
+  refreshTimer = setTimeout(refresh, 4000);
+}
+function refreshSoon() { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 250); }
+
+let jobsTimer = null;
+let prevRunning = 0;
+async function pollJobs() {
+  clearTimeout(jobsTimer);
+  try {
+    JOBS = await api("/api/jobs");
+    for (const j of JOBS) if (j.kind === "test" && j.result) ui.testResults[j.key] = j.result;
+    renderJobs();
+    const running = JOBS.filter((j) => j.status === "running").length;
+    if (running !== prevRunning) { prevRunning = running; refreshSoon(); }
+    if (page === "models" || page === "home") patchProgress();
+  } catch (e) {}
+  jobsTimer = setTimeout(pollJobs, JOBS.some((j) => j.status === "running") ? 800 : 2500);
+}
+setInterval(() => api("/api/ping").catch(() => {}), 5000);
+api("/api/ping").catch(() => {});
+
+const dismissedJobs = new Set();
+function renderJobs() {
+  const shown = JOBS.filter((j) => !dismissedJobs.has(j.id) && (j.status === "running" || j.status === "error"));
+  $("#jobs").innerHTML = shown.slice(0, 4).map((j) => `
+    <div class="job ${j.status}">
+      <div class="job-title">${j.status === "running" ? '<span class="spin"></span>' : "⚠"} ${esc(j.title)}
+        <span class="spacer"></span>
+        ${j.status === "running" && (j.kind === "pull" || j.kind === "ollama-install" || j.kind === "test" || j.kind === "fix-all") ? `<button class="btn ghost sm" data-cancel="${j.id}">Cancel</button>` : ""}
+        ${j.status === "error" ? `<button class="btn ghost sm" data-dismiss="${j.id}">✕</button>` : ""}
+      </div>
+      <div class="job-detail" style="white-space:pre-wrap">${esc(j.status === "error" ? j.error : j.detail || "Working…")}</div>
+      ${j.status === "error" ? `<div class="row" style="gap:6px">${retryFor(j) ? `<button class="btn primary sm" data-retry="${j.id}">Retry</button>` : ""}<button class="btn sm" data-copydiag>Copy details for help</button></div>` : ""}
+      ${j.status === "running" ? bar(j.progress) : ""}
+    </div>`).join("");
+  $("#jobs").querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = () => act("cancel-job", { id: b.dataset.cancel })));
+  $("#jobs").querySelectorAll("[data-retry]").forEach((b) => (b.onclick = () => {
+    const j = JOBS.find((x) => x.id === b.dataset.retry);
+    dismissedJobs.add(j.id); renderJobs();
+    const r = retryFor(j); act(r[0], r[1] || {});
+  }));
+  $("#jobs").querySelectorAll("[data-copydiag]").forEach((b) => (b.onclick = copyDiagnostics));
+  $("#jobs").querySelectorAll("[data-dismiss]").forEach((b) => (b.onclick = () => { dismissedJobs.add(b.dataset.dismiss); renderJobs(); }));
+}
+
+function retryFor(j) {
+  return { pull: ["pull", { model: j.key }], "ollama-install": ["update-ollama"], "ollama-start": ["start-ollama"], test: ["test-model", { model: j.key }], "fix-all": ["fix-all"], context: ["set-context-rec"] }[j.kind];
+}
+
+async function copyDiagnostics() {
+  const r = await act("diagnostics");
+  if (!r) return;
+  try { await navigator.clipboard.writeText(r.text); toast("Copied. Paste it into your message when asking for help."); }
+  catch (e) { modal(`<h2>Details</h2><p>Select all and copy this:</p><textarea style="width:100%;height:260px" readonly>${esc(r.text)}</textarea><div class="actions"><button class="btn" data-close>Close</button></div>`); }
+}
+
+// update inline progress bars without a full re-render
+function patchProgress() {
+  document.querySelectorAll("[data-pull]").forEach((el) => {
+    const j = jobFor("pull", el.dataset.pull);
+    if (j) el.innerHTML = `<div class="small muted" style="margin-bottom:6px">${esc(j.detail || "Starting…")}</div>${bar(j.progress)}`;
+  });
+  const fx = $("#fixProgress");
+  if (fx) {
+    const j = jobFor("fix-all");
+    if (j) fx.innerHTML = `<div class="small muted" style="margin:10px 0 6px">${esc(j.detail || "Working…")}</div>${bar(j.progress)}`;
+  }
+}
+
+// ---------- render ----------
+function render(force) {
+  if (!S) return;
+  renderChrome();
+  if (page === "chat") return updateChatModels();
+  if (page === "code") return updateCodeTop();
+  if ((page === "storage" || page === "bench") && !force) return;
+  const h = JSON.stringify([S, page, ui.testResults, ui.showAddPath, ui.ctxChoice, JOBS.filter((j) => j.status === "running").map((j) => j.kind + j.key)]);
+  const el = $("#page-" + page);
+  // Don't clobber what the user is typing.
+  if (!force && (h === lastHash || el.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName))) return;
+  lastHash = h;
+  ({ bench: renderBench, storage: renderStorage, chat: renderChat, home: renderHome, projects: renderProjects, models: renderModels, health: renderHealth, settings: renderSettings, activity: renderActivity })[page](el);
+  patchProgress();
+}
+
+function renderChrome() {
+  const o = S.ollama;
+  let cls = "bad", txt = "AI engine not installed";
+  if (o.running) { cls = "ok"; txt = "AI engine running"; }
+  else if (o.installed) { cls = "warn"; txt = "AI engine stopped"; }
+  $("#enginePill").innerHTML = `<span class="dot ${cls}"></span><span class="txt">${txt}</span>`;
+  $("#healthDot").hidden = !S.health.some((c) => c.level === "bad" || c.level === "warn");
+  const net = S.netActivity || [];
+  const offJob = jobFor("offline");
+  $("#netBox").innerHTML = `<div class="offline-toggle ${S.offline ? "on" : ""}" id="offToggle" title="Offline mode stops all downloads, update checks and cloud features">
+      <label class="switch" style="transform:scale(.8);margin:-4px"><input type="checkbox" ${S.offline ? "checked" : ""} ${offJob ? "disabled" : ""}><span></span></label>${S.offline ? "Offline mode" : "Online"}</div>
+    <div class="net-line">${S.offline ? "No internet use" : net.length ? "⬇ " + esc(net.join(", ")) : "Network idle"}</div>`;
+  $("#offToggle input").onchange = (e) => setOffline(e.target.checked);
+}
+
+function modelOptions(selected, includeDefault) {
+  const opts = S.models.map((m) => `<option value="${esc(m.name)}" ${m.name === selected ? "selected" : ""}>${esc(m.title)}${m.name === S.config.defaultModel ? " (default)" : ""}</option>`);
+  if (includeDefault) opts.unshift(`<option value="" ${!selected ? "selected" : ""}>Use the default model</option>`);
+  return opts.join("");
+}
+
+async function setOffline(on) {
+  if (on && (S.netActivity || []).length && !(await confirmBox("Stop downloads?", "Turning on offline mode cancels downloads in progress.", "Go offline"))) return render(true);
+  if (on) for (const j of JOBS) if (j.status === "running" && (j.kind === "pull" || j.kind === "ollama-install")) await act("cancel-job", { id: j.id });
+  await act("set-offline", { on }, on ? "Offline mode on. Nothing will use the internet." : "Offline mode off");
+}
+
+async function updateApp() {
+  if (!(await confirmBox(`Update to version ${S.update.latest}?`, "The app downloads the new version from GitHub, checks it, and restarts. Your projects, chats and settings stay. If the assistant is working, it will be stopped.", "Update now"))) return;
+  await act("update-install");
+  toast("Updating… the app will restart by itself.");
+  refresh();
+}
+
+// ----- Home -----
+function renderHome(el) {
+  const c = S.config;
+  let html = "";
+  if (S.app.os === "windows" && !S.app.installed && !ui.dismissInstall) {
+    html += `<div class="banner"><div class="banner-icon">📌</div>
+      <div class="spacer"><b>Keep this app on your PC</b><div class="small muted">Adds Desktop and Start menu shortcuts so it's always one click away.</div></div>
+      <button class="btn primary" id="installSelf">Install</button><button class="btn ghost" id="noInstall">Not now</button></div>`;
+  }
+
+  if (S.update && S.update.available && S.update.supported && !ui.dismissUpdate) {
+    const uj = jobFor("app-update");
+    html += `<div class="banner"><div class="banner-icon">⬆</div>
+      <div class="spacer"><b>Version ${esc(S.update.latest)} is available</b><div class="small muted">${uj ? esc(uj.detail || "Updating…") : `You have ${esc(S.app.version)}. Takes a few seconds; the app restarts and everything else stays.`}</div></div>
+      ${S.update.notes ? `<button class="btn ghost" id="updNotes">What's new</button>` : ""}<button class="btn primary" id="updHome" ${uj ? "disabled" : ""}>${uj ? "Updating…" : "Update now"}</button>${uj ? "" : `<button class="btn ghost" id="updLater">Later</button>`}</div>`;
+  }
+  const ctxOk = (c.contextLength || +S.ollama.contextEnv || 0) >= 32768;
+  if (!S.ready || (!ctxOk && !c.firstRunDone)) {
+    html += renderSetup();
+  } else {
+    if (!c.firstRunDone) api("/api/action", { action: "settings", firstRunDone: true }).catch(() => {});
+    if (ui.project && !c.projects.some((p) => p.id === ui.project)) ui.project = "";
+    if (!ui.project && c.projects.length) ui.project = c.projects[0].id;
+    const proj = c.projects.find((p) => p.id === ui.project);
+    const model = ui.model || (proj && proj.model) || c.defaultModel;
+    html += `<div class="hero">
+      <h1>Ready when you are</h1>
+      <p>Pick a project and start. The assistant reads, writes and runs the code in that folder, all on this computer, and asks before changing anything. Just want to ask questions? Use <button class="link" data-go="chat" style="color:#fff;text-decoration:underline">Chat</button>.</p>
+      <div class="controls">
+        <label>Project
+          <select id="heroProj">
+            ${c.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === ui.project ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+            <option value="" ${!ui.project ? "selected" : ""}>Scratch folder (no project)</option>
+            <option value="__new">＋ New project…</option>
+            <option value="__add">＋ Add an existing folder…</option>
+          </select></label>
+        <label>Model<select id="heroModel">${modelOptions(model)}</select></label>
+        <label>Assistant<div class="seg" id="heroMode">
+          <button data-mode="builtin" class="${c.launchMode === "builtin" ? "on" : ""}" title="Works right here in this app, even offline">Built-in</button>
+          <button data-mode="window" class="${c.launchMode === "window" ? "on" : ""}" title="OpenCode's own window (needs internet)">OpenCode</button>
+          <button data-mode="terminal" class="${c.launchMode === "terminal" ? "on" : ""}" title="OpenCode in a terminal">Terminal</button></div></label>
+        <button class="btn big" id="startBtn">▶&nbsp; Start coding</button>
+      </div>
+    </div>`;
+    const loaded = S.models.filter((m) => m.loaded);
+    html += `<div class="stats">
+      <div class="stat"><div class="k">AI engine</div><div class="v">Running · v${esc(S.ollama.version)}</div></div>
+      <div class="stat"><div class="k">In memory now</div><div class="v">${loaded.length ? esc(loaded.map((m) => m.title).join(", ")) : "Nothing loaded"}</div></div>
+      <div class="stat"><div class="k">Working memory</div><div class="v">${ctxLabel(c.contextLength || +S.ollama.contextEnv)} tokens</div></div>
+      <div class="stat"><div class="k">Your computer</div><div class="v">${S.system.gpu && S.system.vramGB >= 2 ? esc(S.system.gpu) : gb(S.system.ramGB) + " memory"}</div></div>
+    </div>`;
+    const warn = S.health.filter((h) => h.level === "bad" || h.level === "warn");
+    if (warn.length) {
+      html += `<div class="banner warn" style="margin-top:16px"><div class="banner-icon">💡</div><div class="spacer"><b>${esc(warn[0].title)}</b><div class="small muted">${esc(warn[0].text)}</div></div>
+        ${warn[0].fix ? `<button class="btn" data-fix="${esc(warn[0].fix)}">${esc(warn[0].fixLabel)}</button>` : ""}</div>`;
+    }
+    html += `<div class="section"><div class="row"><h2>Recent projects</h2><span class="spacer"></span><button class="link" data-go="projects">All projects →</button></div>`;
+    html += c.projects.length ? `<div class="grid three">${c.projects.slice(0, 6).map(projectCard).join("")}</div>`
+      : `<div class="card empty"><div class="big-emoji">📁</div>No projects yet. A project is just a folder where the assistant keeps your code.<div style="margin-top:12px" class="row" style="justify-content:center"><button class="btn primary" id="emptyNew">New project</button> <button class="btn" id="emptyAdd">Add existing folder</button></div></div>`;
+    html += `</div>`;
+    html += `<div class="section glossary card" style="box-shadow:none;background:var(--panel-2)">
+      <b>How it works:</b> the <b>AI engine</b> (Ollama) runs AI models on your computer. A <b>model</b> is the AI "brain" you download once.
+      The <b>coding assistant</b> (OpenCode) talks to the model and reads and writes files in your project folder. This app sets all three up and keeps them working.</div>`;
+  }
+  el.innerHTML = html;
+  wireCommon(el);
+  const ip = $("#installSelf", el);
+  if (ip) ip.onclick = async () => {
+    const r = await act("install-self");
+    if (r) toast(S.app.installed ? "Shortcuts added" : "Installed. Reopening from your Programs folder…");
+  };
+  const ni = $("#noInstall", el);
+  const uh = $("#updHome", el); if (uh) uh.onclick = () => updateApp();
+  const ul = $("#updLater", el); if (ul) ul.onclick = () => { ui.dismissUpdate = true; render(true); };
+  const unn = $("#updNotes", el); if (unn) unn.onclick = () => modal(`<h2>What's new in ${esc(S.update.latest)}</h2><div class="bubble" style="max-height:60vh;overflow:auto">${md(S.update.notes)}</div><div class="actions"><button class="btn" data-close>Close</button><button class="btn primary" id="updM">Update now</button></div>`, (close) => { $("#updM").onclick = () => { close(); updateApp(); }; });
+  if (ni) ni.onclick = () => { ui.dismissInstall = true; try { sessionStorage.setItem("dismissInstall", "1"); } catch (e) {} render(true); };
+  const hp = $("#heroProj", el);
+  if (hp) hp.onchange = async () => {
+    if (hp.value === "__new") return newProjectFlow();
+    if (hp.value === "__add") return addProjectFlow();
+    ui.project = hp.value; ui.model = "";
+    localStorage.setItem("proj", ui.project);
+    render(true);
+  };
+  const hm = $("#heroModel", el);
+  if (hm) hm.onchange = () => (ui.model = hm.value);
+  el.querySelectorAll("#heroMode [data-mode]").forEach((b) => (b.onclick = () => act("settings", { launchMode: b.dataset.mode })));
+  const sb = $("#startBtn", el);
+  if (sb) sb.onclick = async () => {
+    sb.disabled = true; sb.innerHTML = '<span class="spin"></span>&nbsp; Starting…';
+    await startCoding(ui.project, $("#heroModel").value);
+    setTimeout(() => { sb.disabled = false; sb.innerHTML = "▶&nbsp; Start coding"; }, 2500);
+  };
+  const en = $("#emptyNew", el); if (en) en.onclick = newProjectFlow;
+  const ea = $("#emptyAdd", el); if (ea) ea.onclick = addProjectFlow;
+}
+
+function renderSetup() {
+  const o = S.ollama;
+  const fixing = jobFor("fix-all");
+  const engineOk = o.running && o.launchSupported;
+  const modelOk = S.models.length > 0 && S.models.some((m) => m.name === S.config.defaultModel);
+  const ctxOk = (S.config.contextLength || +o.contextEnv || 0) >= 32768;
+  const rec = S.recommended;
+  const step = (n, done, title, text, btn) => `<div class="step ${done ? "done" : ""}">
+    <div class="step-num">${done ? "✓" : n}</div>
+    <div class="step-body"><div class="step-title">${title}</div><div class="step-text">${text}</div></div>${done ? "" : btn || ""}</div>`;
+  const pull = jobFor("pull");
+  return `<h1>Let's get you set up</h1>
+    <p class="lead">Three things need to be in place before your AI coding assistant can run. You don't need to understand any of them. Press the button and this app does it all.</p>
+    <div class="card">
+      <div class="row wrap"><button class="btn primary big" id="fixAll" ${fixing ? "disabled" : ""}>${fixing ? '<span class="spin"></span>&nbsp; Setting up…' : "✨ Set everything up for me"}</button>
+      <span class="muted small" style="max-width:420px">${S.models.length ? "Takes about a minute." : `Downloads about ${Math.round(rec.sizeGB + (o.installed ? 0 : 1))} GB in total. You can keep using your computer while it works.`}</span></div>
+      <div id="fixProgress"></div>
+      <div class="steps">
+        ${step(1, engineOk, "Install the AI engine", !o.installed ? "Ollama, the free program that runs AI on your PC." : !o.running ? "Installed but not running." : !o.launchSupported ? "Needs an update to run the coding assistant." : "Ollama is running.",
+          `<button class="btn" data-fix="${!o.installed ? "install-ollama" : !o.running ? "start-ollama" : "update-ollama"}" ${fixing ? "disabled" : ""}>${!o.installed ? "Install" : !o.running ? "Start" : "Update"}</button>`)}
+        ${step(2, modelOk, "Download an AI model", S.models.length && !modelOk ? "Pick which model to use by default." :
+          `We picked <b>${esc(rec.title)}</b> for your computer (${gb(rec.sizeGB)}). ${esc(rec.fitText)}${pull ? "" : ` <button class="link" data-go="models">See other options</button>`}`,
+          S.models.length ? `<button class="btn" data-fix="pick-default" ${!o.running ? "disabled" : ""}>Use ${esc(S.models[0].title)}</button>` :
+          `<button class="btn" data-fix="pull-recommended" ${!o.running || pull ? "disabled" : ""}>${pull ? "Downloading…" : "Download"}</button>`)}
+        ${step(3, ctxOk, "Give the assistant enough working memory", `So it can keep your whole task in mind. We'll set ${ctxLabel(S.recContext)} tokens for your computer.`,
+          `<button class="btn" data-fix="set-context-rec" ${fixing ? "disabled" : ""}>Set it</button>`)}
+      </div>
+      <div class="small faint" style="margin-top:6px">The coding assistant itself (OpenCode) installs automatically the first time you start coding.</div>
+    </div>`;
+}
+
+function projectCard(p) {
+  return `<div class="card proj" data-dropproj="${esc(p.id)}">
+    <div class="proj-top"><div class="proj-icon" style="background:${projColor(p.name)}">${esc((p.name[0] || "?").toUpperCase())}</div>
+      <div style="min-width:0;flex:1"><div class="proj-name" title="${esc(p.name)}">${esc(p.name)}</div><div class="proj-path" title="${esc(p.path)}">&lrm;${esc(p.path)}</div></div></div>
+    <div class="proj-actions">
+      <button class="btn primary sm" data-launch="${esc(p.id)}" ${S.ready ? "" : "disabled"}>▶ Start coding</button>
+      <button class="btn sm" data-open="${esc(p.id)}">Open folder</button>
+      ${S.hasVSCode ? `<button class="btn sm" data-code="${esc(p.id)}">VS Code</button>` : ""}
+    </div></div>`;
+}
+
+function wireCommon(el) {
+  el.querySelectorAll("[data-fix]").forEach((b) => (b.onclick = () => act(b.dataset.fix)));
+  el.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => go(b.dataset.go)));
+  el.querySelectorAll("[data-launch]").forEach((b) => (b.onclick = () => startCoding(b.dataset.launch)));
+  el.querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => act("open-folder", { id: b.dataset.open })));
+  el.querySelectorAll("[data-code]").forEach((b) => (b.onclick = () => act("open-vscode", { id: b.dataset.code })));
+  const fa = $("#fixAll", el);
+  if (fa) fa.onclick = () => act("fix-all");
+}
+
+async function startCoding(projectId, model) {
+  if (S.config.launchMode === "builtin") {
+    if (!projectId) return toast("Pick a project first. The assistant works inside a project folder.", true);
+    code.project = projectId; if (model) code.model = model;
+    return go("code");
+  }
+  if (S.config.launchMode === "window" && S.agent.installed) toast("Starting OpenCode… the window opens in a few seconds");
+  const r = await act("launch", { projectId, model: model || "" });
+  if (r && r.needsOpenCode) {
+    modal(`<h2>One-time setup for the coding assistant</h2>
+      <p>OpenCode, the part that works on your project files, isn't installed yet. We'll open a small window that installs and connects it. If it asks to install OpenCode, press <b>Y</b> or <b>Enter</b>.</p>
+      <p>When it's done, close that window and press Start coding again. Or use the Terminal option, which installs it on the way.</p>
+      <div class="actions"><button class="btn" data-close>Not now</button><button class="btn" id="mTerm">Use Terminal</button><button class="btn primary" id="mInst">Install OpenCode</button></div>`, (close) => {
+      $("#mInst").onclick = () => { close(); act("install-opencode", { model: model || "" }, "Installer opened"); };
+      $("#mTerm").onclick = () => { close(); act("launch", { projectId, model: model || "", mode: "terminal" }, "Opening the terminal…"); };
+    });
+  } else if (r && r.fellBack) {
+    modal(`<h2>Opened in the terminal instead</h2>
+      <p>The chat-style OpenCode window couldn't start, so your project opened in the terminal version (it works the same way, just in text). Here's what went wrong:</p>
+      <pre class="mono" style="white-space:pre-wrap;background:var(--panel-2);padding:10px;border-radius:8px;max-height:200px;overflow:auto">${esc(r.fellBack)}</pre>
+      <div class="actions"><button class="btn" id="mDiag">Copy details for help</button><button class="btn" id="mTermDefault">Always use Terminal</button><button class="btn primary" data-close>OK</button></div>`, (close) => {
+      $("#mDiag").onclick = copyDiagnostics;
+      $("#mTermDefault").onclick = () => { close(); act("settings", { launchMode: "terminal" }, "Start coding will now use the terminal"); };
+    });
+  } else if (r && S.config.launchMode === "terminal") toast("Your coding assistant is opening in a new window");
+}
+
+async function newProjectFlow() {
+  const name = await promptBox("New project", `Name your project. We'll make a folder for it in ${S.config.projectsRoot}.`, "e.g. My website", "Create");
+  if (!name) return render(true);
+  const p = await act("new-project", { name }, "Project created");
+  if (p && p.id) { ui.project = p.id; localStorage.setItem("proj", p.id); }
+  render(true);
+}
+
+async function confirmRiskyFolder(reason, path) {
+  const ok = await confirmBox("Use this whole folder?", `${reason}\n\nFolder: ${path}`, "Use it anyway", true);
+  if (!ok) return null;
+  const p = await act("add-project", { path, confirmRisky: true });
+  if (p && p.id) { ui.project = p.id; localStorage.setItem("proj", p.id); toast("Added " + p.name); render(true); }
+  return p;
+}
+
+async function addProjectChecked(params) {
+  const r = await act("add-project", params);
+  if (r && r.riskyFolder) return confirmRiskyFolder(r.riskyFolder, r.path);
+  return r;
+}
+
+async function addProjectFlow() {
+  toast("Choose your project folder in the window that opens");
+  const p = await addProjectChecked({});
+  if (p && p.id) { ui.project = p.id; localStorage.setItem("proj", p.id); toast("Added " + p.name); }
+  else if (S.app.os !== "windows") { ui.showAddPath = true; go("projects"); }
+  render(true);
+}
+
+// ----- Projects -----
+function renderProjects(el) {
+  const c = S.config;
+  let html = `<div class="row"><div><h1>Projects</h1><p class="lead">Each project is a folder. The coding assistant only works inside the folder you start it in.</p></div></div>
+    <div class="row wrap" style="margin-bottom:16px">
+      <button class="btn primary" id="pNew">＋ New project</button>
+      <button class="btn" id="pAdd">Add existing folder</button>
+      <button class="link" id="pType">or paste a folder path</button>
+    </div>
+    <p class="small muted" style="margin-top:-6px">Tips: right-click a folder in File Explorer and choose <b>Code with local AI</b>, or drag a folder onto the app's desktop icon. Drag files onto a project below to copy them into it.</p>`;
+  if (ui.showAddPath) {
+    html += `<div class="card row" style="margin-bottom:16px"><input type="text" id="pPath" placeholder="C:\\Users\\you\\Documents\\my-project" style="flex:1"><button class="btn primary" id="pPathAdd">Add</button></div>`;
+  }
+  if (!c.projects.length) {
+    html += `<div class="card empty"><div class="big-emoji">📁</div>No projects yet.</div>`;
+  } else {
+    html += c.projects.map((p) => `<div class="card" data-dropproj="${esc(p.id)}">
+      <div class="proj-top"><div class="proj-icon" style="background:${projColor(p.name)}">${esc((p.name[0] || "?").toUpperCase())}</div>
+        <div style="min-width:0;flex:1"><div class="proj-name">${esc(p.name)}</div><div class="small muted" style="word-break:break-all">${esc(p.path)}</div></div>
+        <div class="row" style="flex:none">
+          <select data-pmodel="${esc(p.id)}" title="Model for this project" ${S.models.length ? "" : "disabled"}>${modelOptions(p.model, true)}</select>
+        </div></div>
+      <div class="proj-actions" style="margin-top:12px">
+        <button class="btn primary sm" data-launch="${esc(p.id)}" ${S.ready ? "" : "disabled"}>▶ Start coding</button>
+        <button class="btn sm" data-open="${esc(p.id)}">Open folder</button>
+        ${S.hasVSCode ? `<button class="btn sm" data-code="${esc(p.id)}">Open in VS Code</button>` : ""}
+        <span class="spacer"></span>
+        <button class="btn ghost sm" data-notes="${esc(p.id)}">📝 Notes${p.notes ? " ●" : ""}</button>
+        <button class="btn ghost sm" data-protect="${esc(p.id)}">🔒 Protected${(p.protected || []).length ? " (" + p.protected.length + ")" : ""}</button>
+        <button class="btn ghost sm" data-activity="${esc(p.id)}">📜 Activity</button>
+        <button class="btn ghost sm" data-rename="${esc(p.id)}">Rename</button>
+        <button class="btn ghost sm danger" data-remove="${esc(p.id)}">Remove from list</button>
+      </div></div>`).join("");
+  }
+  el.innerHTML = html;
+  wireCommon(el);
+  $("#pNew", el).onclick = newProjectFlow;
+  $("#pAdd", el).onclick = addProjectFlow;
+  $("#pType", el).onclick = () => { ui.showAddPath = !ui.showAddPath; render(true); };
+  const pa = $("#pPathAdd", el);
+  if (pa) {
+    const add = async () => { const v = $("#pPath").value.trim(); if (!v) return; const p = await addProjectChecked({ path: v }); if (p && p.id) { ui.showAddPath = false; toast("Added " + p.name); render(true); } };
+    pa.onclick = add;
+    $("#pPath").onkeydown = (e) => { if (e.key === "Enter") add(); };
+  }
+  el.querySelectorAll("[data-pmodel]").forEach((s) => (s.onchange = () => act("update-project", { id: s.dataset.pmodel, model: s.value }, "Saved")));
+  el.querySelectorAll("[data-notes]").forEach((b) => (b.onclick = () => editNotes(b.dataset.notes)));
+  el.querySelectorAll("[data-protect]").forEach((b) => (b.onclick = () => editProtection(b.dataset.protect)));
+  el.querySelectorAll("[data-activity]").forEach((b) => (b.onclick = async () => { code.project = b.dataset.activity; localStorage.setItem("codeProj", code.project); go("code"); setTimeout(openActivity, 400); }));
+  el.querySelectorAll(".card[data-dropproj]").forEach((c) => { const r = S.projectRisk && S.projectRisk[c.dataset.dropproj]; if (r) c.insertAdjacentHTML("beforeend", `<div class="small" style="color:var(--warn);margin-top:8px">⚠ ${esc(r)}</div>`); });
+  el.querySelectorAll("[data-rename]").forEach((b) => (b.onclick = async () => {
+    const name = await promptBox("Rename project", "This only changes the name shown here, not the folder.", "New name", "Rename");
+    if (name) act("update-project", { id: b.dataset.rename, name, model: (c.projects.find((p) => p.id === b.dataset.rename) || {}).model || "" });
+  }));
+  el.querySelectorAll("[data-remove]").forEach((b) => (b.onclick = async () => {
+    if (await confirmBox("Remove from list?", "The folder and your files stay where they are. It just won't show up here anymore.", "Remove")) act("remove-project", { id: b.dataset.remove });
+  }));
+}
+
+// ----- Models -----
+function renderModels(el) {
+  const sys = S.system;
+  const comp = [sys.ramGB ? gb(sys.ramGB) + " memory" : "", sys.gpu ? (sys.vramGB >= 2 ? `${sys.gpu} (${gb(sys.vramGB)})` : `${sys.gpu} (shared memory)`) : "no dedicated graphics card"].filter(Boolean).join(" · ");
+  let html = `<h1>Models</h1><p class="lead">A model is the AI "brain". Bigger models are smarter but need more memory. Your computer: <b>${esc(comp)}</b>.</p>`;
+  if (!S.ollama.running) {
+    html += `<div class="banner warn"><div class="banner-icon">⏸</div><div class="spacer"><b>The AI engine isn't running</b><div class="small muted">Start it to see and manage your models.</div></div>
+      <button class="btn primary" data-fix="${S.ollama.installed ? "start-ollama" : "install-ollama"}">${S.ollama.installed ? "Start it" : "Install it"}</button></div>`;
+  }
+  if (S.offline) html += `<div class="banner"><div class="banner-icon">✈</div><div class="spacer"><b>Offline mode is on</b><div class="small muted">Downloads are paused. Turn offline mode off (bottom left) to get new models.</div></div></div>`;
+  html += `<h2>Your models</h2>`;
+  if (!S.models.length) {
+    html += `<div class="card empty"><div class="big-emoji">🧠</div>${S.ollama.running ? "You haven't downloaded any models yet. Pick one below." : "Nothing to show yet."}</div>`;
+  } else {
+    html += S.models.map((m) => {
+      const tr = ui.testResults[m.name];
+      const testing = jobFor("test", m.name);
+      const fit = m.catalog ? `<span class="badge ${m.catalog.fit === "great" ? "ok" : m.catalog.fit === "ok" ? "info" : m.catalog.fit === "slow" ? "warn" : "bad"}">${esc(fitWord(m.catalog.fit))}</span>` : "";
+      return `<div class="card">
+        <div class="model">
+          <div class="model-main">
+            <div class="model-name">${esc(m.title)} ${m.default ? '<span class="badge star">★ Default</span>' : ""} ${m.loaded ? `<span class="badge ok">● In memory${m.onGpu > 0 ? (m.onGpu > 0.98 ? " · on graphics card" : ` · ${Math.round(m.onGpu * 100)}% on graphics card`) : " · on processor"}</span>` : ""} ${fit}</div>
+            <div class="model-sub"><span class="mono">${esc(m.name)}</span> · ${esc(m.sizeText)}${m.params ? " · " + esc(m.params) + " parameters" : ""}</div>
+          </div>
+          <div class="row" style="flex:none">
+            ${m.default ? "" : `<button class="btn sm" data-default="${esc(m.name)}">Make default</button>`}
+            <button class="btn sm" data-test="${esc(m.name)}" ${testing ? "disabled" : ""}>${testing ? '<span class="spin"></span> Testing' : "Test speed"}</button>
+            ${m.loaded ? `<button class="btn ghost sm" data-unload="${esc(m.name)}" title="Free up memory">Unload</button>` : ""}
+            <button class="btn ghost sm danger" data-delete="${esc(m.name)}">Delete</button>
+          </div>
+        </div>
+        ${tr ? `<div class="test-out"><b>${tr.tokensPerSec.toFixed(1)} tokens per second.</b> ${esc(tr.verdict)}${tr.loadSeconds > 1 ? ` <span class="muted">(Loading took ${tr.loadSeconds.toFixed(0)}s, only the first time.)</span>` : ""}<pre>${esc(tr.reply.slice(0, 800))}</pre></div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  const have = new Set(S.models.map((m) => m.name));
+  html += `<div class="section"><h2>Recommended for coding</h2><p class="muted small" style="margin-top:-6px">All of these work with the coding assistant. Sizes are approximate.</p>
+    <div class="grid two">${S.catalog.map((c) => {
+      const pulling = jobFor("pull", c.name);
+      const installed = have.has(c.name) || have.has(c.name + ":latest");
+      const isRec = S.sysReady && c.name === S.recommended.name;
+      return `<div class="card cat ${isRec ? "recommended" : ""}">
+        <div class="row"><div class="cat-title">${esc(c.title)}</div><span class="spacer"></span>${isRec ? '<span class="badge star">Best for your PC</span>' : ""}</div>
+        <div class="cat-blurb">${esc(c.blurb)}</div>
+        ${!S.sysReady ? `<div class="small muted">Checking your computer…</div>` : `<div class="row wrap"><span class="badge ${c.fit === "great" ? "ok" : c.fit === "ok" ? "info" : c.fit === "slow" ? "warn" : "bad"}">${esc(fitWord(c.fit))}</span><span class="small muted">${esc(c.fitText)}</span></div>`}
+        ${pulling ? `<div data-pull="${esc(c.name)}"></div>` : `<div class="cat-foot"><span class="small muted">${gb(c.sizeGB)} download</span><span class="spacer"></span>
+          ${installed ? '<span class="badge ok">✓ Downloaded</span>' : `<button class="btn ${isRec ? "primary" : ""} sm" data-pull-btn="${esc(c.name)}" ${S.ollama.running && !S.offline ? "" : "disabled"}>${c.fit === "no" ? "Download anyway" : "Download"}</button>`}</div>`}
+      </div>`;
+    }).join("")}</div></div>`;
+
+  const otherPulls = JOBS.filter((j) => j.kind === "pull" && j.status === "running" && !S.catalog.some((c) => c.name === j.key));
+  html += `<div class="section card"><h2>Get another model</h2>
+    <p class="muted small" style="margin-top:-6px">Know the name of a model from <button class="link" data-url="https://ollama.com/search?c=tools">the Ollama library</button>? Type it here. It needs "tools" support to work with the coding assistant.</p>
+    <div class="row"><input type="text" id="customModel" placeholder="e.g. qwen3.6:27b" style="flex:1"><button class="btn" id="customPull" ${S.ollama.running ? "" : "disabled"}>Download</button></div>
+    ${otherPulls.map((j) => `<div style="margin-top:12px"><b class="small">${esc(j.key)}</b><div data-pull="${esc(j.key)}"></div></div>`).join("")}
+  </div>`;
+  el.innerHTML = html;
+  wireCommon(el);
+  el.querySelectorAll("[data-pull-btn]").forEach((b) => (b.onclick = () => {
+    const c = S.catalog.find((x) => x.name === b.dataset.pullBtn);
+    if (c && S.diskFree && S.diskFree / 2 ** 30 < c.sizeGB + 2) return toast(`Not enough disk space: this needs about ${gb(c.sizeGB)} and you have ${gb(S.diskFree / 2 ** 30)} free.`, true);
+    act("pull", { model: b.dataset.pullBtn });
+  }));
+  el.querySelectorAll("[data-default]").forEach((b) => (b.onclick = () => act("set-default", { model: b.dataset.default }, "Default model updated")));
+  el.querySelectorAll("[data-test]").forEach((b) => (b.onclick = () => act("test-model", { model: b.dataset.test })));
+  el.querySelectorAll("[data-unload]").forEach((b) => (b.onclick = () => act("unload-model", { model: b.dataset.unload }, "Memory freed")));
+  el.querySelectorAll("[data-delete]").forEach((b) => (b.onclick = async () => {
+    const m = S.models.find((x) => x.name === b.dataset.delete);
+    if (await confirmBox(`Delete ${m.title}?`, `This frees ${m.sizeText} of disk space. You can download it again later.`, "Delete", true)) act("delete-model", { model: m.name }, "Deleted");
+  }));
+  el.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
+  const cp = $("#customPull", el);
+  const pullCustom = () => { const v = $("#customModel").value.trim(); if (v) { act("pull", { model: v }); $("#customModel").value = ""; } };
+  cp.onclick = pullCustom;
+  $("#customModel", el).onkeydown = (e) => { if (e.key === "Enter") pullCustom(); };
+}
+const fitWord = (f) => ({ great: "Runs great", ok: "Runs well", slow: "Slow here", no: "Too big" }[f] || f);
+
+// ----- Health -----
+function renderHealth(el) {
+  const o = S.ollama;
+  const fixing = jobFor("fix-all");
+  const problems = S.health.filter((h) => h.fix && (h.level === "bad" || h.level === "warn"));
+  let html = `<h1>Health</h1><p class="lead">Everything your coding assistant depends on, checked every few seconds.</p>
+    <div class="card">
+      <div class="row"><h2 style="margin:0">${problems.length ? `${problems.length} thing${problems.length > 1 ? "s" : ""} to fix` : "Everything looks good"}</h2><span class="spacer"></span>
+      ${problems.some((h) => h.fix !== "install-opencode") ? `<button class="btn primary" id="fixAll" ${fixing ? "disabled" : ""}>${fixing ? '<span class="spin"></span> Fixing…' : "Fix everything"}</button>` : ""}</div>
+      <div id="fixProgress"></div>
+      ${S.health.map((h) => `<div class="check"><div class="check-icon ${h.level}">${{ ok: "✓", warn: "!", bad: "✕", info: "i" }[h.level]}</div>
+        <div class="spacer"><div class="check-title">${esc(h.title)}</div><div class="check-text">${esc(h.text)}</div></div>
+        ${h.fix ? `<button class="btn ${h.level === "bad" ? "primary" : ""} sm" data-fix="${esc(h.fix)}">${esc(h.fixLabel)}</button>` : ""}</div>`).join("")}
+    </div>
+    <div class="section card"><h2>AI engine controls</h2>
+      <div class="row wrap">
+        ${o.running ? `<button class="btn" id="stopEng">Stop</button><button class="btn" data-fix="restart-ollama">Restart</button>` : o.installed ? `<button class="btn primary" data-fix="start-ollama">Start</button>` : `<button class="btn primary" data-fix="install-ollama">Install</button>`}
+        ${o.installed ? `<button class="btn" id="reinstall">Reinstall / update</button>` : ""}
+        <button class="btn ghost" data-which="models">Open models folder</button>
+        <button class="btn ghost" id="copyDiag">Copy details for help</button>
+      </div>
+      <p class="small muted" style="margin-bottom:0">Stopping the engine frees your computer's memory. It also closes any coding sessions that are open.</p>
+    </div>
+    <div class="section card"><h2>Details</h2>
+      <div class="small" style="display:grid;grid-template-columns:180px 1fr;gap:6px 12px">
+        <span class="muted">Ollama</span><span class="mono">${o.version ? "v" + esc(o.version) : o.installed ? "installed, not running" : "not installed"}${o.latest ? ` (latest v${esc(o.latest)})` : ""}</span>
+        <span class="muted">Ollama program</span><span class="mono" style="word-break:break-all">${esc(o.path || "—")}</span>
+        <span class="muted">OpenCode</span><span class="mono" style="word-break:break-all">${esc(S.agent.path || "not installed yet")}</span>
+        <span class="muted">Models folder</span><span class="mono" style="word-break:break-all">${esc(o.modelsDir)}</span>
+        <span class="muted">Free disk space</span><span class="mono">${S.diskFree ? gb(S.diskFree / 2 ** 30) : "—"}</span>
+        <span class="muted">Context (OLLAMA_CONTEXT_LENGTH)</span><span class="mono">${esc(o.contextEnv || "not set")}</span>
+        <span class="muted">This app</span><span class="mono">v${esc(S.app.version)}</span>
+      </div>
+    </div>`;
+  el.innerHTML = html;
+  wireCommon(el);
+  $("#copyDiag", el).onclick = copyDiagnostics;
+  const se = $("#stopEng", el);
+  if (se) se.onclick = async () => { if (await confirmBox("Stop the AI engine?", "Any coding sessions that are open will stop working until you start it again.", "Stop")) act("stop-ollama", {}, "AI engine stopped"); };
+  const ri = $("#reinstall", el);
+  if (ri) ri.onclick = async () => { if (await confirmBox("Reinstall Ollama?", "Downloads the latest Ollama and installs it over the current one. Your models are kept.", "Reinstall")) act("update-ollama"); };
+  el.querySelectorAll("[data-which]").forEach((b) => (b.onclick = () => act("open-folder", { which: b.dataset.which })));
+}
+
+// ----- Settings -----
+function renderSettings(el) {
+  const c = S.config;
+  const curCtx = c.contextLength || +S.ollama.contextEnv || 0;
+  const ctxOpts = [[16384, "16k"], [32768, "32k"], [65536, "64k"], [131072, "128k"]];
+  const sw = (key, val) => `<label class="switch"><input type="checkbox" data-set="${key}" ${val ? "checked" : ""}><span></span></label>`;
+  const isWin = S.app.os === "windows";
+  const ctxJob = jobFor("context");
+  let html = `<h1>Settings</h1><p class="lead">Sensible defaults are already set. Change things here only if you want to.</p>
+    <div class="card"><h2>Coding assistant</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Working memory (context length)</div>
+        <div class="setting-text">How much of your project the AI can keep in mind at once. More is better for coding but uses more memory. Suggested for your computer: <b>${ctxLabel(S.recContext)}</b>. Changing it restarts the AI engine.</div></div>
+        <div class="seg">${ctxOpts.map(([v, l]) => `<button data-ctx="${v}" class="${curCtx === v ? "on" : ""}" ${ctxJob ? "disabled" : ""}>${l}</button>`).join("")}</div></div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Fast memory</div>
+        <div class="setting-text">Turns on flash attention and an 8-bit memory cache in the AI engine. Roughly halves the graphics memory the working memory needs, so you can use a bigger one, with practically the same answers. Changing it restarts the AI engine.</div></div>
+        <label class="switch"><input type="checkbox" id="fastMem" ${c.fastMemory ? "checked" : ""} ${ctxJob ? "disabled" : ""}><span></span></label></div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Default model</div><div class="setting-text">Used when you press Start coding, unless a project picks its own.</div></div>
+        <select id="defModel" ${S.models.length ? "" : "disabled"}>${S.models.length ? modelOptions(c.defaultModel) : "<option>No models yet</option>"}</select></div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Start coding opens in</div><div class="setting-text">Built-in works inside this app and offline. OpenCode window is OpenCode's own interface (needs internet). Terminal is OpenCode's text version.</div></div>
+        <div class="seg"><button data-lm="builtin" class="${c.launchMode === "builtin" ? "on" : ""}">Built-in</button><button data-lm="window" class="${c.launchMode === "window" ? "on" : ""}">OpenCode window</button><button data-lm="terminal" class="${c.launchMode === "terminal" ? "on" : ""}">Terminal</button></div></div>
+      ${isWin ? `<div class="setting"><div class="setting-body"><div class="setting-title">Use Windows Terminal</div><div class="setting-text">Opens the assistant in Windows Terminal when it's installed (nicer colors and fonts).</div></div>${sw("useWindowsTerminal", c.useWindowsTerminal)}</div>` : ""}
+      <div class="setting"><div class="setting-body"><div class="setting-title">New projects folder</div><div class="setting-text mono" style="word-break:break-all">${esc(c.projectsRoot)}</div></div>
+        <button class="btn sm" id="pickRoot">Change…</button></div>
+    </div>
+    <div class="section card"><h2>Internet use</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Offline mode</div>
+        <div class="setting-text">Nothing goes online: no model downloads, no update checks, and Ollama's cloud models and web search are switched off. Ollama's tray app (which downloads updates in the background) is closed and kept from starting at sign-in. Chat and the built-in assistant keep working. Note: commands the assistant runs for you (like installing packages) could still use the internet, and you approve each one.</div></div>
+        <label class="switch"><input type="checkbox" id="offSet" ${S.offline ? "checked" : ""}><span></span></label></div>
+    </div>
+    <div class="section card"><h2>App behaviour</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Start the AI engine when this app opens</div><div class="setting-text">So it's ready the moment you want to code.</div></div>${sw("startOllamaOnOpen", c.startOllamaOnOpen)}</div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Keep running in the tray</div><div class="setting-text">When you close this window, the app stays in the corner of your taskbar. Right-click the icon to start coding or quit.</div></div>${sw("keepInTray", c.keepInTray)}</div>
+      ${isWin ? `<div class="setting"><div class="setting-body"><div class="setting-title">"Code with local AI" in Explorer</div><div class="setting-text">Right-click any folder in File Explorer to open it as a project and start coding.</div></div><label class="switch"><input type="checkbox" id="expMenu" ${c.explorerMenu ? "checked" : ""}><span></span></label></div>` : ""}
+      ${isWin ? `<div class="setting"><div class="setting-body"><div class="setting-title">Start with Windows</div><div class="setting-text">Opens quietly in the tray when you sign in.</div></div>${sw("startWithWindows", c.startWithWindows)}</div>` : ""}
+    </div>
+    <div class="section card"><h2>Storage</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Where models are stored</div><div class="setting-text mono" style="word-break:break-all">${esc(S.ollama.modelsDir)}</div>
+        <div class="setting-text">Models are big. Move them to a drive with more space if needed. Models already downloaded stay in the old folder.</div></div>
+        <div class="row"><button class="btn sm" data-which="models">Open</button><button class="btn sm" id="pickModels">Change…</button></div></div>
+    </div>
+    <div class="section card"><h2>Updates</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Version ${esc(S.app.version)}${S.update.available ? ` <span class="badge star">${esc(S.update.latest)} available</span>` : ""}</div>
+        <div class="setting-text">${S.update.available ? "A new version is ready. Updating takes a few seconds and restarts the app; your projects, chats and settings stay." : S.update.checked && !S.update.error ? "You have the newest version." : S.update.error ? esc(S.update.error) + "." : "New versions come from github.com/kefirman9000/llmanager."}${S.update.checked ? ` <span class="faint">Checked ${new Date(S.update.checked).toLocaleString()}.</span>` : ""}</div></div>
+        <div class="row">${S.update.available && S.update.supported ? `<button class="btn primary sm" id="updNow" ${jobFor("app-update") ? "disabled" : ""}>Update now</button>` : ""}<button class="btn sm" id="updCheck" ${S.offline ? "disabled" : ""}>Check now</button></div></div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Check for updates automatically</div><div class="setting-text">Looks at GitHub when the app starts and twice a day. Never in offline mode. Nothing is installed without your OK.</div></div>${sw("autoUpdateCheck", !c.noUpdateCheck)}</div>
+    </div>
+    ${isWin ? `<div class="section card"><h2>This app</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">${S.app.installed ? "Installed" : "Not installed"}</div><div class="setting-text mono" style="word-break:break-all">${esc(S.app.exe)}</div></div>
+        ${S.app.installed ? `<button class="btn sm" id="mkShort">Re-create shortcuts</button>` : `<button class="btn primary sm" id="installSelf2">Install to this PC</button>`}</div>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Uninstall this app</div><div class="setting-text">Removes the app and its shortcuts. Ollama, your models and your projects are left alone.</div></div>
+        <button class="btn danger sm" id="uninstall">Uninstall</button></div>
+    </div>` : ""}
+    <p class="small faint" style="margin-top:20px">${esc("Local AI Coding Manager v" + S.app.version)} · Runs OpenCode with Ollama. Nothing you type leaves your computer unless you choose a cloud model.</p>`;
+  el.innerHTML = html;
+  wireCommon(el);
+  el.querySelectorAll("[data-set]").forEach((i) => (i.onchange = () => act("settings", { [i.dataset.set]: i.checked }, "Saved")));
+  const em = $("#expMenu", el); if (em) em.onchange = () => act("explorer-menu", { on: em.checked }, em.checked ? "Added to the right-click menu" : "Removed from the right-click menu");
+  $("#offSet", el).onchange = (e) => setOffline(e.target.checked);
+  el.querySelectorAll("[data-lm]").forEach((b) => (b.onclick = () => act("settings", { launchMode: b.dataset.lm }, "Saved")));
+  el.querySelectorAll("[data-ctx]").forEach((b) => (b.onclick = () => act("set-context", { value: +b.dataset.ctx })));
+  const fm = $("#fastMem", el); if (fm) fm.onchange = () => act("fast-memory", { on: fm.checked });
+  const uc = $("#updCheck", el); if (uc) uc.onclick = async () => { uc.disabled = true; const r = await act("update-check"); await refresh(); render(true); if (r) toast(r.available ? `Version ${r.latest} is available` : "You have the newest version"); };
+  const upn = $("#updNow", el); if (upn) upn.onclick = () => updateApp();
+  el.querySelectorAll("[data-which]").forEach((b) => (b.onclick = () => act("open-folder", { which: b.dataset.which })));
+  const dm = $("#defModel", el); if (dm) dm.onchange = () => act("set-default", { model: dm.value }, "Default model updated");
+  $("#pickRoot", el).onclick = async () => { const r = await act("pick-folder"); if (r && r.path) act("settings", { projectsRoot: r.path }, "Saved"); };
+  $("#pickModels", el).onclick = async () => {
+    const r = await act("pick-folder");
+    if (r && r.path && await confirmBox("Move model storage?", `New downloads will go to ${r.path}. The AI engine will restart. Models already downloaded stay where they are, so you may need to download them again.`, "Change")) act("set-models-dir", { path: r.path });
+  };
+  const ms = $("#mkShort", el); if (ms) ms.onclick = () => act("create-shortcuts", {}, "Shortcuts created on your Desktop and Start menu");
+  const is2 = $("#installSelf2", el); if (is2) is2.onclick = () => act("install-self", {}, "Installed. Reopening from your Programs folder…");
+  const un = $("#uninstall", el);
+  if (un) un.onclick = async () => { if (await confirmBox("Uninstall this app?", "The app and its shortcuts will be removed and it will close. Ollama, your models and your projects stay.", "Uninstall", true)) { await act("uninstall"); document.body.innerHTML = '<div class="empty" style="padding-top:30vh">Uninstalled. You can close this window.</div>'; } };
+}
+
+// ----- Activity -----
+async function renderActivity(el) {
+  el.innerHTML = `<h1>App log</h1><p class="lead">What the app itself has been doing, across all projects. Useful if something goes wrong. For what happened inside a project, use 📜 Activity on the Code page.</p><div class="card log" id="logBox">Loading…</div>`;
+  try {
+    const logs = await api("/api/logs");
+    $("#logBox").innerHTML = logs.length ? logs.slice().reverse().map((l) => `<div class="log-line ${esc(l.level)}"><span class="t">${new Date(l.time).toLocaleTimeString()}</span><span class="m">${esc(l.text)}</span></div>`).join("") : "Nothing yet.";
+  } catch (e) {}
+}
+
+// ----- Chat -----
+const chat = { attached: [], list: [], cur: null, streaming: null, model: localStorage.getItem("chatModel") || "", think: localStorage.getItem("chatThink") !== "0" };
+
+// ----- Markdown for replies: headings, lists (nested, task lists), tables,
+// quotes, rules, links, and code blocks with syntax colours. Everything is
+// escaped first, so model output can't inject HTML. -----
+function md(text) {
+  const parts = String(text).split(/```/);
+  let out = "";
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const nl = part.indexOf("\n");
+      const lang = nl >= 0 ? part.slice(0, nl).trim() : "";
+      const code = nl >= 0 ? part.slice(nl + 1) : part;
+      out += `<div class="codeblock"><div class="codeblock-head">${esc(lang || "code")}<button data-copy>Copy</button></div><pre>${highlight(code.replace(/\n$/, ""), lang)}</pre></div>`;
+    } else out += mdBlocks(part);
+  });
+  return out;
+}
+
+function mdInline(s) {
+  const codes = [];
+  let h = esc(s).replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  const links = [];
+  const keep = (html) => { links.push(html); return `\u0001${links.length - 1}\u0001`; };
+  h = h
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => keep(`<a href="#" data-link="${u}" title="${u}">${t}</a>`))
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, (_, pre, u) => pre + keep(`<a href="#" data-link="${u}" title="${u}">${u}</a>`))
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/__([^_]+)__/g, "<b>$1</b>")
+    .replace(/~~([^~]+)~~/g, "<s>$1</s>")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1<i>$2</i>")
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1<i>$2</i>");
+  return h.replace(/\u0001(\d+)\u0001/g, (_, n) => links[+n]).replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[+n]}</code>`);
+}
+
+const tableSepRe = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+function splitRow(line) {
+  let l = line.trim();
+  if (l.startsWith("|")) l = l.slice(1);
+  if (l.endsWith("|") && !l.endsWith("\\|")) l = l.slice(0, -1);
+  return l.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+}
+
+function mdBlocks(s) {
+  const lines = s.split("\n");
+  let html = "", para = [], quote = [];
+  const lists = []; // stack of { t: "ul"|"ol", indent }
+  const flushP = () => { if (para.length) { html += `<p>${para.map(mdInline).join("<br>")}</p>`; para = []; } };
+  const closeLists = (toIndent = -1) => {
+    while (lists.length && lists[lists.length - 1].indent > toIndent) { html += `</li></${lists.pop().t}>`; }
+  };
+  const flushQ = () => { if (quote.length) { html += `<blockquote>${mdBlocks(quote.join("\n"))}</blockquote>`; quote = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let m;
+    if ((m = line.match(/^\s{0,3}>\s?(.*)$/))) { flushP(); closeLists(); quote.push(m[1]); continue; }
+    flushQ();
+    if (!line.trim()) { flushP(); continue; }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushP(); closeLists(); html += "<hr>"; continue; }
+    if ((m = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      flushP(); closeLists();
+      const lvl = m[1].length <= 2 ? 3 : m[1].length === 3 ? 4 : 5;
+      html += `<h${lvl}>${mdInline(m[2])}</h${lvl}>`; continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && tableSepRe.test(lines[i + 1])) {
+      flushP(); closeLists();
+      const head = splitRow(line);
+      const align = splitRow(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
+      let rows = "";
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows += `<tr>${splitRow(lines[i]).map((c, k) => `<td${align[k] ? ` style="text-align:${align[k]}"` : ""}>${mdInline(c)}</td>`).join("")}</tr>`;
+        i++;
+      }
+      i--;
+      html += `<div class="table-wrap"><table><thead><tr>${head.map((c, k) => `<th${align[k] ? ` style="text-align:${align[k]}"` : ""}>${mdInline(c)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+      continue;
+    }
+    if ((m = line.match(/^(\s*)([-*+•]|\d+[.)])\s+(.*)$/))) {
+      flushP();
+      const indent = m[1].replace(/\t/g, "    ").length;
+      const t = /\d/.test(m[2]) ? "ol" : "ul";
+      let item = m[3];
+      const top = lists[lists.length - 1];
+      if (!top || indent > top.indent + 1) {
+        html += t === "ol" && /^\d+/.test(m[2]) && +m[2].match(/\d+/)[0] !== 1 ? `<ol start="${+m[2].match(/\d+/)[0]}">` : `<${t}>`;
+        lists.push({ t, indent });
+      } else {
+        closeLists(indent + 1);
+        const cur = lists[lists.length - 1];
+        if (cur && cur.t !== t && cur.indent <= indent) { html += `</li></${lists.pop().t}><${t}>`; lists.push({ t, indent }); }
+        else html += "</li>";
+      }
+      const task = item.match(/^\[( |x|X)\]\s+(.*)$/);
+      if (task) item = null;
+      html += task ? `<li class="task"><span class="tick ${task[1] !== " " ? "on" : ""}">${task[1] !== " " ? "✓" : ""}</span>${mdInline(task[2])}` : `<li>${mdInline(item)}`;
+      continue;
+    }
+    if (lists.length && /^\s{2,}\S/.test(line) && !para.length) {
+      // continuation of a list item
+      html += "<br>" + mdInline(line.trim()); continue;
+    }
+    closeLists();
+    para.push(line);
+  }
+  flushQ(); flushP(); closeLists();
+  return html;
+}
+
+// --- syntax colours (small, offline, good enough for reading) ---
+const hlLangs = (() => {
+  const kw = (s) => new Set(s.split(" "));
+  const js = kw("async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield true false null undefined interface type enum implements private public protected readonly as declare namespace abstract");
+  const py = kw("and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield True False None self match case");
+  const go = kw("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil");
+  const rs = kw("as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while");
+  const c = kw("auto break case catch char class const continue default delete do double else enum explicit extern false float for friend goto if inline int long namespace new nullptr operator private protected public return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while bool string var let val fun override sealed abstract final interface package import extends implements internal async await is in out object when null");
+  const sh = kw("if then else elif fi for while do done case esac in function return exit export local echo cd set unset source alias read shift");
+  const ps = kw("function param if else elseif foreach for while do switch return break continue try catch finally throw begin process end in");
+  const bat = kw("echo set if else goto call exit for in do not exist errorlevel setlocal endlocal rem pause cd start");
+  const sql = kw("select from where and or not insert into values update set delete create table drop alter add primary key foreign references join left right inner outer on group by order having limit offset as distinct null is in like between union all index view");
+  const lua = kw("and break do else elseif end false for function goto if in local nil not or repeat return then true until while");
+  const rb = kw("alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield require attr_accessor");
+  const hash = { line: /#.*/ }, slash = { line: /\/\/.*/, block: /\/\*[\s\S]*?\*\// };
+  return {
+    js: { kw: js, ...slash, str: /`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
+    py: { kw: py, ...hash, str: /("""|''')[\s\S]*?\1|[rbfu]{0,2}"(?:\\.|[^"\\\n])*"|[rbfu]{0,2}'(?:\\.|[^'\\\n])*'/i },
+    go: { kw: go, ...slash, str: /`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
+    rs: { kw: rs, ...slash, str: /"(?:\\.|[^"\\])*"/ },
+    c: { kw: c, ...slash, str: /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
+    sh: { kw: sh, ...hash, str: /"(?:\\.|[^"\\])*"|'[^']*'/ },
+    ps: { kw: ps, line: /#.*/, block: /<#[\s\S]*?#>/, str: /"(?:`.|[^"`])*"|'[^']*'/ },
+    bat: { kw: bat, line: /(?:^|\n)\s*(?:rem\b|::).*/i, str: /"[^"\n]*"/ },
+    sql: { kw: sql, line: /--.*/, block: /\/\*[\s\S]*?\*\//, str: /'(?:''|[^'])*'/, ci: true },
+    lua: { kw: lua, line: /--.*/, block: /--\[\[[\s\S]*?\]\]/, str: /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
+    rb: { kw: rb, ...hash, str: /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/ },
+    json: { kw: kw("true false null"), str: /"(?:\\.|[^"\\\n])*"/ },
+    yaml: { kw: kw("true false null yes no on off"), ...hash, str: /"(?:\\.|[^"\\\n])*"|'[^'\n]*'/ },
+    css: { kw: kw("important media import from to"), block: /\/\*[\s\S]*?\*\//, str: /"[^"\n]*"|'[^'\n]*'/ },
+  };
+})();
+const hlAlias = { javascript: "js", jsx: "js", ts: "js", typescript: "js", tsx: "js", mjs: "js", cjs: "js", node: "js", vue: "js", svelte: "js",
+  python: "py", py3: "py", python3: "py", gdscript: "py", gd: "py", golang: "go", rust: "rs", java: "c", cpp: "c", "c++": "c", h: "c", hpp: "c", cs: "c", csharp: "c", kotlin: "c", kt: "c", swift: "c", dart: "c", scala: "c", php: "c",
+  bash: "sh", shell: "sh", zsh: "sh", console: "sh", powershell: "ps", ps1: "ps", pwsh: "ps", cmd: "bat", batch: "bat", ruby: "rb", yml: "yaml", toml: "yaml", ini: "yaml", scss: "css", less: "css", jsonc: "json" };
+
+function highlight(code, lang) {
+  lang = (lang || "").toLowerCase().split(/[\s{]/)[0];
+  if (/^(html|xml|svg|vue-html)$/.test(lang)) return hlMarkup(code);
+  const L = hlLangs[hlAlias[lang] || lang];
+  if (!L || code.length > 60000) return esc(code);
+  const parts = [L.block, L.line, L.str].filter(Boolean).map((r) => `(${r.source})`);
+  const re = new RegExp(`${parts.join("|")}|(\\b\\d[\\d_]*(?:\\.\\d+)?(?:e[+-]?\\d+)?\\b|\\b0x[\\da-f]+\\b)|([A-Za-z_$@][\\w$]*)`, "gi");
+  const nBlock = L.block ? 1 : 0, nLine = L.line ? 1 : 0;
+  let out = "", last = 0, m;
+  while ((m = re.exec(code))) {
+    if (m.index === re.lastIndex) { re.lastIndex++; continue; }
+    out += esc(code.slice(last, m.index));
+    const tok = m[0];
+    // Work out which group matched by position (string groups may contain inner groups).
+    let cls = "";
+    let g = 1;
+    if (L.block) { if (m[g] !== undefined) cls = "hl-com"; g += 1 + (L.block.source.match(/\((?!\?)/g) || []).length; }
+    if (!cls && L.line) { if (m[g] !== undefined) cls = "hl-com"; g += 1 + (L.line.source.match(/\((?!\?)/g) || []).length; }
+    if (!cls && L.str) { if (m[g] !== undefined) cls = "hl-str"; g += 1 + (L.str.source.match(/\((?!\?)/g) || []).length; }
+    if (!cls && m[g] !== undefined) cls = "hl-num";
+    if (!cls && m[g + 1] !== undefined) {
+      const w = L.ci ? tok.toLowerCase() : tok;
+      if (L.kw.has(w)) cls = "hl-kw";
+      else if (/^[A-Z][a-z0-9]/.test(tok)) cls = "hl-type";
+      else if (code[re.lastIndex] === "(") cls = "hl-fn";
+    }
+    out += cls ? `<span class="${cls}">${esc(tok)}</span>` : esc(tok);
+    last = re.lastIndex;
+  }
+  void nBlock; void nLine;
+  return out + esc(code.slice(last));
+}
+
+function hlMarkup(code) {
+  return esc(code)
+    .replace(/&lt;!--[\s\S]*?--&gt;/g, (c) => `<span class="hl-com">${c}</span>`)
+    .replace(/(&lt;\/?)([\w:-]+)([\s\S]*?)(\/?&gt;)/g, (_, a, tag, attrs, b) =>
+      `${a}<span class="hl-kw">${tag}</span>${attrs.replace(/([\w:-]+)(=)(&quot;[\s\S]*?&quot;|&#39;[\s\S]*?&#39;)/g, '<span class="hl-type">$1</span>$2<span class="hl-str">$3</span>')}${b}`);
+}
+
+async function loadChats() { chat.list = (await act("chat-list")) || []; }
+
+function chatModelOptions() {
+  if (!S || !S.models.length) return "<option>No models yet</option>";
+  if (!chat.model || !S.models.some((m) => m.name === chat.model)) chat.model = S.config.defaultModel || S.models[0].name;
+  return S.models.map((m) => `<option value="${esc(m.name)}" ${m.name === chat.model ? "selected" : ""}>${esc(m.title)}${m.thinks ? " 🧠" : ""}</option>`).join("");
+}
+function updateChatModels() {
+  const sel = $("#chatModel");
+  if (sel && document.activeElement !== sel) {
+    const html = chatModelOptions();
+    if (sel.dataset.h !== html) { sel.innerHTML = html; sel.dataset.h = html; }
+  }
+}
+
+async function renderChat(el) {
+  if (!el.dataset.built) {
+    el.dataset.built = "1";
+    el.innerHTML = `<div class="chat">
+      <div class="chat-list"><div class="chat-list-head"><button class="btn primary" id="newChat" style="width:100%">＋ New chat</button></div><div class="chat-items" id="chatItems"></div></div>
+      <div class="chat-main">
+        <div class="chat-top"><b id="chatTitle">New chat</b><span class="spacer"></span>
+          <label class="row small muted" title="Let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠 Think</label>
+          <select id="chatModel"></select></div>
+        <div class="chat-scroll" id="chatScroll"><div class="chat-inner" id="chatMsgs"></div></div>
+        <div class="chat-input"><div id="chatFiles" class="row wrap" style="max-width:820px;margin:0 auto 6px;gap:6px"></div><div class="composer">
+          <button class="btn ghost sm" id="chatAttach" title="Attach files">📎</button><input type="file" id="chatFileIn" multiple hidden>
+          <textarea id="chatIn" rows="1" placeholder="Ask anything, or paste code…  (Enter to send, Shift+Enter for a new line, Esc to stop)"></textarea>
+          <button class="btn primary" id="chatSend">Send</button></div>
+          <div class="small faint" style="text-align:center;margin-top:6px">Runs entirely on this computer. To let the AI edit your project files, use Start coding on the Home page.</div></div>
+      </div></div>`;
+    $("#newChat").onclick = () => { if (chat.streaming) return; chat.cur = null; drawChat(); $("#chatIn").focus(); };
+    const ta = $("#chatIn");
+    ta.oninput = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
+    ta.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+      else if (e.key === "Escape" && chat.streaming) { e.preventDefault(); chat.streaming.abort(); }
+    };
+    $("#chatSend").onclick = () => (chat.streaming ? chat.streaming.abort() : sendChat());
+    $("#chatModel").onchange = (e) => { chat.model = e.target.value; localStorage.setItem("chatModel", chat.model); };
+    $("#chatAttach").onclick = () => $("#chatFileIn").click();
+    $("#chatFileIn").onchange = async (e) => { await attachFiles([...e.target.files].map((f) => ({ file: f, path: f.name }))); e.target.value = ""; };
+    $("#chatThink").checked = chat.think;
+    $("#chatThink").onchange = (e) => { chat.think = e.target.checked; localStorage.setItem("chatThink", chat.think ? "1" : "0"); };
+    $("#chatMsgs").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-copy]");
+      if (b) { navigator.clipboard.writeText(b.closest(".codeblock").querySelector("pre").textContent); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); }
+      const sg = e.target.closest("[data-suggest]");
+      if (sg) { $("#chatIn").value = sg.dataset.suggest; sendChat(); }
+    });
+    await loadChats();
+  }
+  updateChatModels();
+  drawChatList();
+  drawChat();
+}
+
+function drawChatList() {
+  const box = $("#chatItems");
+  if (!box) return;
+  box.innerHTML = chat.list.length ? chat.list.map((c) => `<div class="chat-item ${chat.cur && chat.cur.id === c.id ? "on" : ""}" data-id="${esc(c.id)}"><span class="t">${esc(c.title || "Untitled")}</span><button class="x" data-del="${esc(c.id)}" title="Delete">✕</button></div>`).join("")
+    : `<div class="small faint" style="padding:8px 10px">Your chats will appear here.</div>`;
+  box.querySelectorAll(".chat-item").forEach((it) => (it.onclick = async (e) => {
+    if (e.target.closest("[data-del]")) return;
+    if (chat.streaming) return;
+    chat.cur = await act("chat-get", { id: it.dataset.id });
+    if (chat.cur && chat.cur.model) chat.model = chat.cur.model;
+    updateChatModels(); drawChatList(); drawChat();
+  }));
+  box.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+    if (!(await confirmBox("Delete this chat?", "This can't be undone.", "Delete", true))) return;
+    await act("chat-delete", { id: b.dataset.del });
+    if (chat.cur && chat.cur.id === b.dataset.del) chat.cur = null;
+    await loadChats(); drawChatList(); drawChat();
+  }));
+}
+
+// ----- live thinking (like Claude: "Thinking… 7s" while it reasons, then "Thought for 12s") -----
+const thinkOpen = {}; // block id -> true/false once the user has clicked it
+function fmtSecs(ms) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+function thinkHTML(m, live, key) {
+  const hasThink = !!(m.thinking && m.thinking.trim());
+  const answering = !!(m.content && m.content.trim());
+  if (live && !hasThink && !answering) {
+    // Nothing streamed yet: the model is reading the conversation (or thinking silently).
+    const since = m.started || Date.now();
+    const hint = m.noThink ? `<span class="faint"> · this model doesn't share its reasoning</span>` : "";
+    return `<div class="think-block waiting"><div class="think-head"><span class="think-dot"></span><span class="think-label"><span data-since="${since}" data-pre="Reading and planning… ">Reading and planning…</span>${hint}</span></div></div>`;
+  }
+  if (!hasThink) return "";
+  const thinkingNow = live && !answering && !m.thinkMs;
+  const open = key in thinkOpen ? thinkOpen[key] : thinkingNow;
+  const label = thinkingNow
+    ? `<span data-since="${m.thinkStart || m.started || Date.now()}" data-pre="Thinking… ">Thinking…</span>`
+    : m.thinkMs ? `Thought for ${fmtSecs(m.thinkMs)}` : "Thought process";
+  const text = m.thinking.trim();
+  const preview = thinkingNow ? "" : `<span class="think-preview">${esc(lastLine(text))}</span>`;
+  return `<div class="think-block ${thinkingNow ? "live" : "done"} ${open ? "open" : ""}" data-think="${esc(key)}">
+    <button class="think-head" type="button"><span class="think-dot"></span><span class="think-label">${label}</span>${open ? "" : preview}<span class="think-chev">›</span></button>
+    <div class="think-body"><div class="think-text">${esc(text)}${thinkingNow ? '<span class="think-caret"></span>' : ""}</div></div></div>`;
+}
+function lastLine(t) {
+  const lines = t.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+  const l = lines.length ? lines[lines.length - 1] : "";
+  return l.length > 90 ? l.slice(0, 90) + "…" : l;
+}
+// Keep live thinking scrolled to its newest line, and tick the timers.
+function afterThinkRender(root) {
+  root.querySelectorAll(".think-block.live .think-body").forEach((b) => { b.scrollTop = b.scrollHeight; b.classList.toggle("overflow", b.scrollHeight > b.clientHeight + 4); });
+  tickTimers(root);
+}
+function tickTimers(root) {
+  (root || document).querySelectorAll("[data-since]").forEach((el) => {
+    const t = Math.max(0, Date.now() - +el.dataset.since);
+    el.textContent = (el.dataset.pre || "") + (t >= 1000 ? fmtSecs(t) : "");
+  });
+}
+setInterval(() => tickTimers(), 500);
+document.addEventListener("click", async (e) => {
+  const ln = e.target.closest("a[data-link]");
+  if (ln) {
+    e.preventDefault();
+    const u = ln.dataset.link;
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(u)) return act("open-local-url", { url: u });
+    if (await confirmBox("Open this link in your browser?", u, "Open")) act("open-link", { url: u });
+    return;
+  }
+  const h = e.target.closest(".think-head");
+  if (!h || !h.closest("[data-think]")) return;
+  const blk = h.closest("[data-think]");
+  const key = blk.dataset.think;
+  const open = !blk.classList.contains("open");
+  thinkOpen[key] = open;
+  blk.classList.toggle("open", open);
+  const pv = blk.querySelector(".think-preview");
+  if (pv) pv.hidden = open;
+});
+
+function msgHTML(m, live, key) {
+  if (m.role === "user") {
+    const chips = (m.files || []).map((f) => `<span class="badge info">📎 ${esc(f)}</span>`).join(" ");
+    let shown = m.shown;
+    if (shown === undefined) shown = m.files && m.files.length ? m.content.replace(/^(File: [^\n]*\n```[\s\S]*?```\n\n)+/, "") : m.content;
+    return `<div class="msg user"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${esc(shown)}</div></div>`;
+  }
+  const think = thinkHTML(m, live, key || "");
+  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : md(m.content || "");
+  if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
+  if (!body && !think) return "";
+  return `<div class="msg assistant">${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}</div>`;
+}
+
+function drawChat() {
+  const box = $("#chatMsgs");
+  if (!box) return;
+  $("#chatTitle").textContent = chat.cur && chat.cur.title ? chat.cur.title : "New chat";
+  const msgs = chat.cur ? chat.cur.messages || [] : [];
+  if (!msgs.length) {
+    const ready = S && S.ollama.running && S.models.length;
+    box.innerHTML = `<div class="chat-empty"><h2>What can I help with?</h2><div>${ready ? "Chatting with your local model. Nothing leaves this computer." : S && !S.ollama.running ? "The AI engine isn't running. Start it from the Health page." : "Download a model on the Models page first."}</div>
+      ${ready ? `<div class="suggest">${["Explain what a REST API is, simply", "Write a Python script that renames all photos in a folder by date", "Why is my JavaScript fetch returning a Promise?", "Help me plan a small to-do list web app"].map((t) => `<button data-suggest="${esc(t)}">${esc(t)}</button>`).join("")}</div>` : ""}</div>`;
+    return;
+  }
+  const cid = chat.cur.id || "new";
+  box.innerHTML = msgs.map((m, i) => msgHTML(m, chat.streaming && i === msgs.length - 1, `c-${cid}-${i}`)).join("");
+  afterThinkRender(box);
+}
+
+function scrollChat(force) {
+  const sc = $("#chatScroll");
+  if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
+}
+
+async function sendChat() {
+  const ta = $("#chatIn");
+  const text = ta.value.trim();
+  if (!text || chat.streaming) return;
+  if (!S || !S.ollama.running) return toast("Start the AI engine first (Health page)", true);
+  if (!S.models.length) return toast("Download a model first (Models page)", true);
+  ta.value = ""; ta.style.height = "auto";
+  if (!chat.cur) chat.cur = { id: "", title: "", model: chat.model, messages: [] };
+  chat.cur.model = chat.model;
+  const files = chat.attached.splice(0);
+  drawAttached();
+  const content = files.length ? files.map((f) => `File: ${f.path}\n\`\`\`\n${f.text}\n\`\`\``).join("\n\n") + "\n\n" + text : text;
+  chat.cur.messages.push({ role: "user", content, files: files.map((f) => f.path), shown: text });
+  const curModel = S.models.find((m) => m.name === chat.model);
+  const reply = { role: "assistant", content: "", thinking: "", started: Date.now(), noThink: !(curModel && curModel.thinks) };
+  chat.cur.messages.push(reply);
+  const ctrl = new AbortController();
+  chat.streaming = ctrl;
+  $("#chatSend").textContent = "Stop";
+  drawChat(); scrollChat(true);
+  let last = 0;
+  try {
+    const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think }) });
+    const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (!line.trim()) continue;
+        let j; try { j = JSON.parse(line); } catch (e) { continue; }
+        if (j.error) reply.error = j.error;
+        if (j.message) {
+          const t = j.message.thinking || "", c = j.message.content || "";
+          if (t && !reply.thinkStart) reply.thinkStart = Date.now();
+          if (c && reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
+          reply.content += c; reply.thinking += t;
+        }
+      }
+      if (Date.now() - last > 60) { last = Date.now(); drawChat(); scrollChat(); }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") reply.error = "Lost connection to the AI engine.";
+  }
+  if (!reply.content && !reply.error && ctrl.signal.aborted) reply.content = "_(stopped)_";
+  chat.streaming = null;
+  $("#chatSend").textContent = "Send";
+  if (reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
+  if (!reply.thinking) delete reply.thinking;
+  delete reply.started; delete reply.thinkStart; delete reply.noThink;
+  drawChat(); scrollChat();
+  if (!chat.cur.title) {
+    const first = chat.cur.messages.find((m) => m.role === "user");
+    const t = ((first && (first.shown || first.content)) || "").replace(/\s+/g, " ").trim();
+    chat.cur.title = t.length > 60 ? t.slice(0, 60) + "…" : t || (first && first.files ? first.files.join(", ") : "Chat");
+  }
+  const saved = await act("chat-save", { chat: chat.cur });
+  if (saved) { chat.cur.id = saved.id; chat.cur.title = saved.title; $("#chatTitle").textContent = saved.title; await loadChats(); drawChatList(); }
+}
+
+// ----- Code (built-in assistant) -----
+const code = { project: localStorage.getItem("codeProj") || "", model: "", state: null, version: -1, timer: null, approval: "ask" };
+
+function updateCodeTop() {
+  const ps = $("#codeProj"), ms = $("#codeModel");
+  if (!ps || !S) return;
+  const pr = S.config.projects.find((x) => x.id === code.project);
+  const nb = $("#codeNotes");
+  if (nb) nb.textContent = pr && pr.notes ? "📝 Notes ●" : "📝 Notes";
+  const cc = $("#codeCheck");
+  if (cc && document.activeElement !== cc) cc.checked = !(pr && pr.noAutoCheck);
+  if (document.activeElement !== ps) {
+    const h = S.config.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === code.project ? "selected" : ""}>${esc(p.name)}</option>`).join("") + `<option value="__add">＋ Add a folder…</option><option value="__new">＋ New project…</option>`;
+    if (ps.dataset.h !== h) { ps.innerHTML = h; ps.dataset.h = h; }
+  }
+  if (document.activeElement !== ms) {
+    if (!code.model || !S.models.some((m) => m.name === code.model)) code.model = S.config.defaultModel || (S.models[0] && S.models[0].name) || "";
+    const h = S.models.length ? S.models.map((m) => `<option value="${esc(m.name)}" ${m.name === code.model ? "selected" : ""}>${esc(m.title)}${m.thinks ? " 🧠" : ""}${m.tools === false ? " (can't edit files)" : ""}</option>`).join("") : "<option>No models yet</option>";
+    if (ms.dataset.h !== h) { ms.innerHTML = h; ms.dataset.h = h; }
+  }
+}
+
+async function renderCode(el) {
+  if (!S) return;
+  if (!code.project || !S.config.projects.some((p) => p.id === code.project)) code.project = (S.config.projects[0] || {}).id || "";
+  if (!el.dataset.built) {
+    el.dataset.built = "1";
+    el.innerHTML = `<div class="code-wrap">
+      <aside class="files-pane" id="filesPane">
+        <div class="pane-head">Files<span class="spacer"></span><button class="btn ghost sm" id="treeRefresh" title="Refresh">⟳</button><button class="btn ghost sm" id="treeHide" title="Hide">⟨</button></div>
+        <div class="tree" id="tree"></div>
+      </aside>
+      <div class="code-main">
+      <div class="code-top">
+        <button class="btn ghost sm" id="treeShow" title="Show files" hidden>☰ Files</button>
+        <select id="codeProj" title="Project"></select>
+        <select id="codeModel" title="Model"></select>
+        <select id="codeApproval" title="When the assistant needs your OK">
+          <option value="ask" title="Ask before every change">Ask first</option>
+          <option value="auto-edit" title="Edit files freely, ask before commands">Auto-edit</option>
+          <option value="auto" title="Do everything without asking">Full auto</option></select>
+        <label class="row small" title="The assistant writes a plan for you to approve before changing anything" style="gap:5px;cursor:pointer"><input type="checkbox" id="codePlan"> Plan first</label>
+        <label class="row small" title="After the assistant changes files, check them for mistakes (syntax errors, broken JSON) and have it fix what it finds. Set a custom check command in 📝 Notes" style="gap:5px;cursor:pointer"><input type="checkbox" id="codeCheck"> Auto-check</label>
+        <button class="btn sm" id="codeNotes" title="Notes the assistant reads every session">📝 Notes</button>
+        <button class="btn sm" id="codeProtect" title="Safety: containment and protected files">🔒</button>
+        <button class="btn sm" id="codeActivity" title="Everything that happened in this project">📜</button>
+        <span class="spacer"></span>
+        <span class="ctx-meter" id="ctxMeter" hidden><span class="ctx-bar"><i></i></span><span class="ctx-txt"></span></span>
+        <span class="grp"><button class="btn primary sm" id="runBtn" title="Run this project">▶ Run</button><button class="btn sm" id="runEdit" title="Change how it runs">✎</button></span>
+        <button class="btn sm" id="codeUndo" title="Put back every file the assistant changed in this session">↶ Undo</button>
+        <button class="btn sm" id="codeHistory" title="Past sessions">🕘</button>
+        <button class="btn sm" id="codeReset" title="Start a new session">＋ New</button>
+      </div>
+      <div class="chat-scroll" id="codeScroll"><div class="chat-inner" id="codeMsgs"></div></div>
+      <div class="chat-input"><div class="composer">
+        <textarea id="codeIn" rows="1" placeholder="Describe what you want to build or change…  (Enter to send, Shift+Enter for a new line, Esc to stop)"></textarea>
+        <button class="btn primary" id="codeSend">Send</button></div>
+        <div class="small faint" style="text-align:center;margin-top:6px">Works only inside the project folder. Every change can be undone. Drag files here to add them to the project.</div></div>
+      </div>
+      <aside class="viewer-pane" id="viewer" hidden>
+        <div class="viewer-tabs" id="vTabs"></div>
+        <div class="viewer-tool" id="vTool"></div>
+        <div class="viewer-body" id="vBody"></div>
+      </aside>
+    </div>`;
+    wireWorkspace();
+    $("#codeProj").onchange = async (e) => {
+      if (e.target.value === "__add") { await addProjectFlow(); go("code"); return; }
+      if (e.target.value === "__new") { await newProjectFlow(); go("code"); return; }
+      code.project = e.target.value; localStorage.setItem("codeProj", code.project); code.version = -1; resetWorkspace(); pollCode(true);
+    };
+    $("#codeModel").onchange = (e) => (code.model = e.target.value);
+    $("#codeApproval").onchange = (e) => { code.approval = e.target.value; if (code.project) act("agent-settings", { projectId: code.project, approval: code.approval }); };
+    $("#codeReset").onclick = async () => { if (code.project && (await act("agent-reset", { projectId: code.project }))) { code.version = -1; pollCode(true); toast("Started a new session. The old one is in History."); } };
+    const ta = $("#codeIn");
+    ta.oninput = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
+    ta.onkeydown = (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendCode(); }
+      else if (e.key === "Escape" && code.state && code.state.running) { e.preventDefault(); act("agent-stop", { projectId: code.project }); }
+    };
+    $("#codeSend").onclick = () => (code.state && code.state.running ? act("agent-stop", { projectId: code.project }) : sendCode());
+    $("#codeMsgs").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-copy]");
+      if (b) { navigator.clipboard.writeText(b.closest(".codeblock").querySelector("pre").textContent); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); return; }
+      const ap = e.target.closest("[data-approve]");
+      if (ap) { act("agent-approve", { projectId: code.project, id: ap.dataset.approve, allow: ap.dataset.allow === "1", always: ap.dataset.always === "1" }); setTimeout(() => pollCode(true), 150); return; }
+      const sg = e.target.closest("[data-suggest]");
+      if (sg) { $("#codeIn").value = sg.dataset.suggest; sendCode(); return; }
+      const un = e.target.closest("[data-undo]");
+      if (un) { undoFrom(+un.dataset.undo); return; }
+      const pl = e.target.closest("[data-plan]");
+      if (pl) {
+        if (pl.dataset.plan === "go") sendCode({ text: "Looks good. Go ahead with the plan.", plan: false });
+        else { const ta = $("#codeIn"); ta.value = "Change the plan: "; ta.focus(); }
+        return;
+      }
+      const of = e.target.closest("[data-openfile]");
+      if (of) openFile(of.dataset.openfile);
+    });
+  }
+  updateCodeTop();
+  if (code.project && !code.treeLoaded) loadTree("");
+  code.version = -1;
+  pollCode(true);
+}
+
+async function pollCode(once) {
+  clearTimeout(code.timer);
+  if (page !== "code") return;
+  if (code.project) {
+    try {
+      const st = await api("/api/action", { action: "agent-state", projectId: code.project });
+      if (st.version !== code.version || st.projectId !== (code.state && code.state.projectId)) { code.state = st; code.version = st.version; drawCode(); }
+    } catch (e) {}
+  } else drawCode();
+  code.timer = setTimeout(pollCode, code.state && code.state.running ? 350 : 2500);
+}
+
+const toolIcon = { check: "🔍", code_map: "🗺", delete_file: "🗑", move_file: "↪", preview_errors: "🐞", list_files: "📁", read_file: "📄", search: "🔎", write_file: "✏️", edit_file: "✏️", run_command: "▶" };
+const statusBadge = (s) => ({ blocked: '<span class="badge bad">Blocked</span>', pending: '<span class="badge warn">Waiting for you</span>', running: '<span class="spin"></span>', done: '<span class="badge ok">Done</span>', rejected: '<span class="badge">Skipped</span>', error: '<span class="badge bad">Problem</span>' }[s] || "");
+
+function diffHTML(d) {
+  return `<div class="diff">${d.split("\n").filter((l, i, a) => !(i === a.length - 1 && l === "")).map((l) => {
+    const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : l.startsWith("@@") ? "hunk" : "";
+    return `<div class="${c}">${esc(l.startsWith("@@") ? "⋯" : l)}</div>`;
+  }).join("")}</div>`;
+}
+
+// How full the model's working memory is. Near the top, answers get worse
+// and older parts of the session get shortened, so suggest a fresh session.
+function drawCtxMeter(st) {
+  const el = $("#ctxMeter");
+  if (!el) return;
+  if (!st || !st.ctxUsed || !st.ctxMax) { el.hidden = true; return; }
+  const pct = Math.min(100, Math.round((st.ctxUsed / st.ctxMax) * 100));
+  el.hidden = false;
+  el.className = "ctx-meter " + (pct >= 85 ? "bad" : pct >= 65 ? "warn" : "");
+  el.querySelector("i").style.width = pct + "%";
+  el.querySelector(".ctx-txt").textContent = `${pct}% memory`;
+  el.title = `This session uses about ${st.ctxUsed.toLocaleString()} of the model's ${st.ctxMax.toLocaleString()} tokens of working memory.` +
+    (pct >= 65 ? " It's getting full: older results are shortened automatically. Press ＋ New for a fresh start (the project notes carry over)." : "");
+}
+
+function drawCode() {
+  const box = $("#codeMsgs");
+  if (!box) return;
+  const st = code.state;
+  const send = $("#codeSend");
+  if (send) send.textContent = st && st.running ? "Stop" : "Send";
+  const ub = $("#codeUndo");
+  if (ub) ub.disabled = !st || st.running || !(st.turns || []).some((t) => !t.undone && t.files && t.files.length);
+  if (st && $("#codeApproval") && document.activeElement !== $("#codeApproval")) { $("#codeApproval").value = st.approval || "ask"; code.approval = st.approval || "ask"; }
+  if (!code.project) {
+    box.innerHTML = `<div class="chat-empty"><h2>Pick a project</h2><div>The assistant works inside one folder at a time.</div><div class="suggest"><button id="cNew">New project</button><button id="cAdd">Add an existing folder</button></div></div>`;
+    $("#cNew").onclick = async () => { await newProjectFlow(); go("code"); };
+    $("#cAdd").onclick = async () => { await addProjectFlow(); go("code"); };
+    return;
+  }
+  const items = (st && st.items) || [];
+  const riskBanner = S.projectRisk && S.projectRisk[code.project] ? `<div class="banner warn" style="margin-bottom:14px"><div class="banner-icon">⚠</div><div class="spacer"><b>This project is a very broad folder</b><div class="small muted">${esc(S.projectRisk[code.project])}</div></div></div>` : "";
+  if (!items.length) {
+    const p = S.config.projects.find((x) => x.id === code.project);
+    const ready = S.ollama.running && S.models.length;
+    box.innerHTML = riskBanner + `<div class="chat-empty"><h2>What should we build?</h2><div>Working in <b>${esc(p ? p.path : "")}</b>. ${ready ? "The assistant shows every change before saving it." : S.ollama.running ? "Download a model first (Models page)." : "Start the AI engine first (Health page)."}</div>
+      ${ready ? `<div class="suggest">${["Explain how this project is organized", "Create a simple web page with a to-do list", "Find bugs and suggest fixes", "Add a README that explains how to run this"].map((t) => `<button data-suggest="${esc(t)}">${esc(t)}</button>`).join("")}</div>` : ""}</div>`;
+    return;
+  }
+  const sc = $("#codeScroll");
+  const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+  const turnByItem = {};
+  for (const t of st.turns || []) turnByItem[t.itemId] = t;
+  box.innerHTML = riskBanner + items.map((it) => {
+    if (it.kind === "user") {
+      const t = turnByItem[it.id];
+      const undo = t && t.files && t.files.length && !t.undone && !st.running ? `<button class="link undo-link" data-undo="${t.n}" title="${esc(t.files.join(", "))}">↶ Undo changes from here (${uniqCount(st.turns, t.n)} file${uniqCount(st.turns, t.n) === 1 ? "" : "s"})</button>` : t && t.undone ? `<div class="undo-link faint">Changes undone</div>` : "";
+      return msgHTML({ role: "user", content: it.text, files: it.files }) + undo;
+    }
+    if (it.kind === "assistant") {
+      const isLastPlan = it.plan && !st.running && it.id === lastAssistantId(items);
+      return msgHTML({ role: "assistant", content: it.text, thinking: it.thinking, started: it.started, thinkStart: it.thinkStart, thinkMs: it.thinkMs, noThink: !st.canThink }, it.status === "running", `a-${st.sessionId}-${it.id}`) + (isLastPlan ? `<div class="banner" style="margin:-8px 0 18px"><div class="banner-icon">📋</div><div class="spacer"><b>Plan ready</b><div class="small muted">Nothing has been changed yet.</div></div><button class="btn" data-plan="change">✏ Change the plan</button><button class="btn primary" data-plan="go">✅ Go ahead</button></div>` : "");
+    }
+    if (it.kind === "error") return `<div class="banner warn" style="margin-bottom:12px"><div class="banner-icon">⚠</div><div class="spacer">${esc(it.text)}</div><button class="btn sm" data-copydiag2>Copy details</button></div>`;
+    if (it.kind === "info") return `<div class="small muted" style="text-align:center;margin:8px 0 16px">${esc(it.text)}</div>`;
+    const isEdit = it.tool === "write_file" || it.tool === "edit_file";
+    const fileOp = it.tool === "delete_file" ? ["Delete this?", "Delete"] : it.tool === "move_file" ? ["Move this?", "Move"] : null;
+    let body = "";
+    if (isEdit && it.detail) body += diffHTML(it.detail);
+    if (it.tool === "run_command" && it.detail) body += `<div class="cmd">&gt; ${esc(it.detail)}</div>`;
+    if (it.risk) body += `<div class="risk ${esc(it.riskLevel || "danger")}"><span>${it.riskLevel === "network" ? "🌐" : "⚠"}</span><span>${esc(it.risk)}${it.riskLevel === "block" ? " It was not run, and can't be." : it.status === "pending" && it.riskLevel === "danger" ? " Check it carefully: this always asks, even in Full auto." : ""}</span></div>`;
+    if (it.tool === "delete_file" && it.detail) body += it.detail.startsWith("- ") ? `<pre class="small" style="margin:8px 12px;max-height:160px;overflow:auto">${esc(it.detail)}</pre>` : diffHTML(it.detail);
+    if (it.status === "pending") body += `<div class="approve-bar"><b class="small">${fileOp ? fileOp[0] : isEdit ? "Save this change?" : "Run this command?"}</b><span class="spacer"></span>
+        <button class="btn sm" data-approve="${esc(it.id)}" data-allow="0">Skip</button>
+        ${isEdit ? `<button class="btn sm" data-approve="${esc(it.id)}" data-allow="1" data-always="1" title="Stop asking about file changes in this session">Allow all edits</button>` : ""}
+        <button class="btn ${it.riskLevel === "danger" ? "danger" : "primary"} sm" data-approve="${esc(it.id)}" data-allow="1">${fileOp ? fileOp[1] : isEdit ? "Save" : it.riskLevel === "danger" ? "Run anyway" : "Run"}</button></div>`;
+    if (it.output && !isEdit) body += `<details ${it.tool === "run_command" ? "open" : ""}><summary>${it.status === "error" ? "Details" : "Output"}</summary><pre>${esc(it.output)}</pre></details>`;
+    else if (it.output && it.status === "error") body += `<details open><summary>Details</summary><pre>${esc(it.output)}</pre></details>`;
+    const open = it.path && it.status === "done" ? `<button class="btn ghost sm" data-openfile="${esc(it.path)}">View</button>` : "";
+    return `<div class="toolrow ${it.status} ${it.status === "pending" && it.riskLevel === "danger" ? "danger" : ""}"><div class="toolrow-head"><span class="ic">${toolIcon[it.tool] || "•"}</span><span class="sum" title="${esc(it.summary)}">${esc(it.summary)}</span>${open}${statusBadge(it.status)}</div>${body}</div>`;
+  }).join("") + (st.running && !items.some((i) => i.status === "pending" || i.status === "running") ? `<div class="think-block waiting"><div class="think-head"><span class="think-dot"></span><span class="think-label">Working…</span></div></div>` : "");
+  afterThinkRender(box);
+  drawCtxMeter(st);
+  box.querySelectorAll("[data-copydiag2]").forEach((b) => (b.onclick = copyDiagnostics));
+  onWorkspaceChange(st);
+  if (atBottom || items.some((i) => i.status === "pending")) sc.scrollTop = sc.scrollHeight;
+}
+
+async function editProtection(projectId, addPath) {
+  const pr = S.config.projects.find((x) => x.id === projectId);
+  if (!pr) return toast("Pick a project first", true);
+  const rules = (pr.protected || []).map((r) => ({ ...r }));
+  if (addPath && !rules.some((r) => r.pattern === addPath)) rules.push({ pattern: addPath, hide: false });
+  let allow = !!pr.allowSecrets;
+  let iso = pr.isolation || "contained";
+  const isoOpts = [
+    ["contained", "Contained (recommended)", "Temp files, download caches and “global” installs stay in a hidden .sandbox folder inside the project. Python packages go into the project’s own .venv. Commands that mention other folders always ask first."],
+    ["locked", "Locked to this folder", "Everything in Contained, plus commands that mention other folders are refused" + (S.app.os === "windows" ? ", and Windows itself stops commands from writing anywhere outside the project." : ".") + " Some tools that insist on writing to your user folder may not work."],
+    ["off", "Off", "Commands use your normal settings and can install things for your whole computer (they still ask first)."],
+  ];
+  const draw = () => {
+    modal(`<h2>Safety for ${esc(pr.name)}</h2>
+      <h3 style="margin:4px 0 6px">Keep this project contained</h3>
+      <div class="iso-opts">${isoOpts.map(([v, t, d]) => `<label class="iso-opt ${iso === v ? "on" : ""}"><input type="radio" name="iso" value="${v}" ${iso === v ? "checked" : ""}><span><b>${t}</b><br><span class="small muted">${d}</span></span></label>`).join("")}</div>
+      <h3 style="margin:18px 0 6px">Protected files</h3>
+      <p style="margin-top:0">The assistant can't change these. Tick "Hide" to stop it reading them too. Use a folder name ending in / for a whole folder (e.g. <code>assets/</code>), or wildcards (e.g. <code>*.db</code>).</p>
+      <div id="rulesBox">${rules.length ? rules.map((r, i) => `<div class="rules-row"><input type="text" data-pat="${i}" value="${esc(r.pattern)}" style="flex:1">
+        <label class="small row" style="gap:4px"><input type="checkbox" data-hide="${i}" ${r.hide ? "checked" : ""}>Hide</label><button class="btn ghost sm" data-rm="${i}">✕</button></div>`).join("") : `<div class="small muted" style="padding:6px 0">No protected files yet.</div>`}</div>
+      <div class="row" style="margin-top:10px"><input type="text" id="newPat" placeholder="Add a file or folder, e.g. assets/ or config.json" style="flex:1"><button class="btn" id="addPat">Add</button></div>
+      <label class="row small" style="margin-top:16px;gap:8px;align-items:flex-start"><input type="checkbox" id="allowSec" ${allow ? "checked" : ""} style="margin-top:3px">
+        <span>Let the assistant see password and key files<br><span class="muted">By default, files like .env, *.key, *.pem and id_rsa are hidden from the assistant and can't be changed by it.</span></span></label>
+      <p class="small faint" style="margin:12px 0 0">Note: protected files cover the assistant's own file tools. Commands it runs could still touch them, which is why commands ask for your OK.</p>
+      <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="saveRules">Save</button></div>`, (close) => {
+      const sync = () => {
+        $("#modalBox").querySelectorAll("[data-pat]").forEach((i) => (rules[+i.dataset.pat].pattern = i.value));
+        $("#modalBox").querySelectorAll("[data-hide]").forEach((i) => (rules[+i.dataset.hide].hide = i.checked));
+        allow = $("#allowSec").checked;
+        const r = $("#modalBox").querySelector("[name=iso]:checked"); if (r) iso = r.value;
+      };
+      $("#modalBox").querySelectorAll("[name=iso]").forEach((r) => (r.onchange = () => { sync(); draw(); }));
+      $("#modalBox").querySelectorAll("[data-rm]").forEach((b) => (b.onclick = () => { sync(); rules.splice(+b.dataset.rm, 1); draw(); }));
+      const add = () => { sync(); const v = $("#newPat").value.trim(); if (v) { rules.push({ pattern: v, hide: false }); draw(); } };
+      $("#addPat").onclick = add;
+      $("#newPat").onkeydown = (e) => { if (e.key === "Enter") add(); };
+      $("#saveRules").onclick = async () => {
+        sync();
+        if ((pr.isolation || "contained") !== iso && !(await act("project-isolation", { projectId, level: iso }))) return;
+        if (await act("protect-set", { projectId, rules: rules.filter((r) => r.pattern.trim()), allowSecrets: allow }, "Safety settings saved")) { close(); await refresh(); if (page === "code") refreshTree(); }
+      };
+    });
+  };
+  draw();
+}
+
+const actIcon = { create: "✨", edit: "✏️", command: "▶", blocked: "⛔", run: "🏃", undo: "↶", save: "💾", session: "💬", protect: "🔒" };
+const actGroups = { all: null, changes: ["create", "edit", "save", "undo"], commands: ["command", "run"], blocked: ["blocked"], conversation: ["session"] };
+async function openActivity() {
+  if (!code.project) return toast("Pick a project first", true);
+  code.actFilter = code.actFilter || "all";
+  code.activity = (await act("activity", { projectId: code.project })) || [];
+  code.showActivity = true;
+  openViewer("activity");
+}
+function drawActivityTab() {
+  const list = (code.activity || []).filter((e) => !actGroups[code.actFilter] || actGroups[code.actFilter].includes(e.kind));
+  $("#vTool").innerHTML = `<div class="chips">${Object.keys(actGroups).map((k) => `<button class="chip ${code.actFilter === k ? "on" : ""}" data-af="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</div>
+    <span class="spacer"></span><button class="btn ghost sm" id="actRefresh">⟳</button><button class="btn sm" id="actExport">Export</button>`;
+  let html = "", day = "";
+  for (const e of list) {
+    const d = new Date(e.time);
+    const ds = d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    if (ds !== day) { day = ds; html += `<div class="act-day">${esc(ds)}</div>`; }
+    const body = e.detail ? `<details><summary>${esc(e.text)}</summary><pre>${esc(e.detail)}</pre></details>` : esc(e.text);
+    html += `<div class="act-row"><span class="t">${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</span><span class="i">${actIcon[e.kind] || "•"}</span><div style="flex:1;min-width:0">${body}</div>${e.path ? `<button class="btn ghost sm" data-openfile="${esc(e.path)}">View</button>` : ""}</div>`;
+  }
+  $("#vBody").innerHTML = html || `<div class="empty">Nothing here yet. Changes, commands and runs in this project will be listed here.</div>`;
+  $("#vTool").querySelectorAll("[data-af]").forEach((b) => (b.onclick = () => { code.actFilter = b.dataset.af; drawActivityTab(); }));
+  $("#actRefresh").onclick = openActivity;
+  $("#actExport").onclick = () => {
+    const pr = S.config.projects.find((x) => x.id === code.project) || { name: "project" };
+    const text = (code.activity || []).slice().reverse().map((e) => `${new Date(e.time).toLocaleString()}  [${e.kind}]  ${e.text}${e.detail ? "\n" + e.detail.split("\n").map((l) => "    " + l).join("\n") : ""}`).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([`Activity for ${pr.name}\n\n` + text], { type: "text/plain" }));
+    a.download = `${pr.name.replace(/[^\w\- ]+/g, "")} activity.txt`;
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  $("#vBody").querySelectorAll("[data-openfile]").forEach((b) => (b.onclick = () => openFile(b.dataset.openfile)));
+}
+
+// ----- Test bench -----
+const bench = { tasks: null, run: null, history: [], timer: null, pick: null, minutes: 10, viewing: null };
+
+async function renderBench(el) {
+  if (!bench.tasks) bench.tasks = (await act("bench-tasks")) || [];
+  const [st, hist] = await Promise.all([act("bench-state"), act("bench-history")]);
+  bench.history = Array.isArray(hist) ? hist : [];
+  if (st && st.id) bench.run = st;
+  else if (!bench.run && bench.history.length) bench.run = bench.history[0];
+  drawBench(el);
+  pollBench();
+}
+
+function pollBench() {
+  clearTimeout(bench.timer);
+  if (page !== "bench") return;
+  if (bench.run && bench.run.running) {
+    bench.timer = setTimeout(async () => {
+      const st = await act("bench-state");
+      if (st && st.id) {
+        const was = bench.run.running;
+        bench.run = st;
+        if (was && !st.running) { const h = await act("bench-history"); if (Array.isArray(h)) bench.history = h; }
+        if (!bench.viewing || bench.viewing === st.id) drawBench($("#page-bench"), true);
+      }
+      pollBench();
+    }, 1000);
+  }
+}
+
+const benchModels = () => (S.models || []).filter((m) => m.tools !== false);
+function benchScoreCls(r) { return !r.total ? "" : r.score === r.total ? "ok" : r.score * 2 >= r.total ? "warn" : "bad"; }
+const fmtDur = (s) => (s >= 60 ? `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s` : `${Math.round(s)}s`);
+
+function drawBench(el, liveOnly) {
+  if (!el) return;
+  const run = bench.run;
+  const ms = benchModels();
+  if (!bench.pick) bench.pick = { models: new Set(ms.filter((m) => m.default).map((m) => m.name).concat(ms.length ? [] : [])), tasks: new Set(bench.tasks.map((t) => t.ID)) };
+  if (!bench.pick.models.size && ms.length) bench.pick.models.add(ms[0].name);
+  const running = run && run.running;
+  if (liveOnly && $("#benchMatrix")) { $("#benchMatrix").innerHTML = benchMatrix(run); wireBenchCells(); $("#benchHead").innerHTML = benchHead(run); wireBenchHead(); return; }
+  const n = bench.pick.models.size * bench.pick.tasks.size;
+  el.innerHTML = `<h1>Test bench</h1>
+    <p class="lead">Give your models the same small coding jobs and see which one does best on this computer. The assistant works on each job on its own, in Full auto with Auto-check on, and anything risky is declined. Then the app checks the result: does the page run without errors, do the tests pass, is the output right.</p>
+    ${running ? "" : `<div class="card"><h2>New test</h2>
+      <div class="bench-cols">
+        <div><div class="setting-title" style="margin-bottom:6px">Models</div>
+          ${ms.length ? ms.map((m) => `<label class="bench-pick"><input type="checkbox" data-bm="${esc(m.name)}" ${bench.pick.models.has(m.name) ? "checked" : ""}> ${esc(m.title)}${m.thinks ? " 🧠" : ""} <span class="faint small">${esc(m.params || "")}</span></label>`).join("") : `<div class="small muted">No models that can work on files yet. Download one on the Models page.</div>`}</div>
+        <div><div class="setting-title" style="margin-bottom:6px">Jobs</div>
+          ${bench.tasks.map((t) => `<label class="bench-pick" title="${esc(t.Prompt)}"><input type="checkbox" data-bt="${esc(t.ID)}" ${bench.pick.tasks.has(t.ID) ? "checked" : ""}> <span><b>${esc(t.Title)}</b><br><span class="small muted">${esc(t.About)}</span></span></label>`).join("")}</div>
+      </div>
+      <div class="row" style="margin-top:14px;gap:10px;flex-wrap:wrap">
+        <span class="small muted">Time limit per job</span>
+        <div class="seg">${[5, 10, 20, 30].map((m) => `<button data-bmin="${m}" class="${bench.minutes === m ? "on" : ""}">${m} min</button>`).join("")}</div>
+        <span class="spacer"></span>
+        <span class="small muted">${n} job${n === 1 ? "" : "s"}, up to ${fmtDur(n * bench.minutes * 60)}</span>
+        <button class="btn primary" id="benchGo" ${n && S.ollama.running ? "" : "disabled"}>▶ Start test</button>
+      </div>
+      <p class="small faint" style="margin:10px 0 0">Each job gets its own folder in <span class="mono">${esc(S.config.projectsRoot)}${S.app.os === "windows" ? "\\" : "/"}Test bench</span>, so you can open and try what each model made. For fair speed numbers, close games and other heavy programs while it runs.</p>
+    </div>`}
+    ${run ? `<div class="card"><div class="row" id="benchHead">${benchHead(run)}</div><div id="benchMatrix">${benchMatrix(run)}</div></div>` : ""}
+    ${bench.history.length > 1 || (bench.history.length && (!run || run.id !== bench.history[0].id)) ? `<div class="card"><h2>Earlier tests</h2>${bench.history.map((h) => {
+      const tot = h.results.reduce((t, r) => t + r.score, 0), all = h.results.reduce((t, r) => t + r.total, 0);
+      return `<button class="bench-hist ${run && run.id === h.id ? "on" : ""}" data-bh="${esc(h.id)}"><span>${new Date(h.started).toLocaleString()}</span><span class="muted small">${h.models.map(esc).join(", ")}</span><span class="spacer"></span><span class="badge ${all ? (tot === all ? "ok" : tot * 2 >= all ? "warn" : "bad") : ""}">${all ? Math.round((tot / all) * 100) + "%" : "–"}</span></button>`;
+    }).join("")}</div>` : ""}`;
+  el.querySelectorAll("[data-bm]").forEach((c) => (c.onchange = () => { c.checked ? bench.pick.models.add(c.dataset.bm) : bench.pick.models.delete(c.dataset.bm); drawBench(el); }));
+  el.querySelectorAll("[data-bt]").forEach((c) => (c.onchange = () => { c.checked ? bench.pick.tasks.add(c.dataset.bt) : bench.pick.tasks.delete(c.dataset.bt); drawBench(el); }));
+  el.querySelectorAll("[data-bmin]").forEach((b) => (b.onclick = () => { bench.minutes = +b.dataset.bmin; drawBench(el); }));
+  el.querySelectorAll("[data-bh]").forEach((b) => (b.onclick = () => { bench.run = bench.history.find((h) => h.id === b.dataset.bh); bench.viewing = bench.run.id; drawBench(el); }));
+  const go = $("#benchGo");
+  if (go) go.onclick = async () => {
+    const r = await act("bench-start", { models: [...bench.pick.models], tasks: bench.tasks.filter((t) => bench.pick.tasks.has(t.ID)).map((t) => t.ID), minutes: bench.minutes });
+    if (r) { bench.run = r; bench.viewing = null; drawBench(el); pollBench(); }
+  };
+  wireBenchCells(); wireBenchHead();
+}
+
+function benchHead(run) {
+  const done = run.results.filter((r) => r.status === "done").length;
+  return `<h2 style="margin:0">${run.running ? `<span class="spin"></span>&nbsp; Testing… ${done}/${run.results.length}` : `Results`} <span class="faint small" style="font-weight:normal">${new Date(run.started).toLocaleString()}</span></h2><span class="spacer"></span>
+    ${run.running ? `<button class="btn" id="benchStop">Stop</button>` : `<button class="btn" id="benchCopy">Copy report</button>`}`;
+}
+function wireBenchHead() {
+  const s = $("#benchStop"); if (s) s.onclick = () => act("bench-stop");
+  const c = $("#benchCopy"); if (c) c.onclick = () => { navigator.clipboard.writeText(benchReport(bench.run)); toast("Report copied. Paste it anywhere to share it."); };
+}
+
+function benchMatrix(run) {
+  const title = (id) => ((bench.tasks || []).find((t) => t.ID === id) || { Title: id }).Title;
+  const cell = (r) => {
+    if (!r) return "<td></td>";
+    const i = run.results.indexOf(r);
+    if (r.status === "waiting") return `<td class="bcell faint">waiting</td>`;
+    if (r.status === "running") return `<td class="bcell live"><span class="spin"></span> ${fmtDur(r.seconds || 0)}<div class="small muted">${esc(r.live || "")}</div></td>`;
+    if (r.status === "stopped" && !r.total) return `<td class="bcell faint" data-bi="${i}">stopped</td>`;
+    if (r.status === "error") return `<td class="bcell" data-bi="${i}"><span class="badge bad">error</span></td>`;
+    return `<td class="bcell" data-bi="${i}"><span class="badge ${benchScoreCls(r)}">${r.score}/${r.total}</span><div class="small muted">${fmtDur(r.seconds)} · ${r.steps} steps${r.note ? " · ⚠" : ""}</div></td>`;
+  };
+  const head = `<tr><th></th>${run.models.map((m) => `<th>${esc(((S.models || []).find((x) => x.name === m) || { title: m }).title)}</th>`).join("")}</tr>`;
+  const rows = run.tasks.map((t) => `<tr><th class="bt">${esc(title(t))}</th>${run.models.map((m) => cell(run.results.find((r) => r.model === m && r.task === t))).join("")}</tr>`).join("");
+  const sum = run.models.map((m) => {
+    const rs = run.results.filter((r) => r.model === m && r.status === "done");
+    const sc = rs.reduce((t, r) => t + r.score, 0), tot = rs.reduce((t, r) => t + r.total, 0);
+    const time = rs.reduce((t, r) => t + r.seconds, 0);
+    const tps = rs.filter((r) => r.tokPerSec).map((r) => r.tokPerSec);
+    return `<td class="bcell"><b>${tot ? Math.round((sc / tot) * 100) + "%" : "–"}</b><div class="small muted">${rs.length ? fmtDur(time) + " total" : ""}${tps.length ? ` · ${Math.round(tps.reduce((a, b) => a + b, 0) / tps.length)} tok/s` : ""}</div></td>`;
+  }).join("");
+  return `<div class="table-wrap" style="margin-top:12px"><table class="bench-table">${head}${rows}<tr class="bsum"><th class="bt">Overall</th>${sum}</tr></table></div>
+    <p class="small faint" style="margin:8px 0 0">Click a result to see what was checked, the files it made, and everything the assistant did.</p>`;
+}
+
+function wireBenchCells() {
+  document.querySelectorAll("#benchMatrix [data-bi]").forEach((c) => (c.onclick = () => benchDetail(bench.run.results[+c.dataset.bi])));
+}
+
+async function benchDetail(r) {
+  const t = (bench.tasks || []).find((x) => x.ID === r.task) || { Title: r.task, Prompt: "" };
+  const st = r.projectId ? await api("/api/action", { action: "run-state", projectId: r.projectId }).catch(() => null) : null;
+  modal(`<h2>${esc(t.Title)} <span class="faint" style="font-weight:normal">· ${esc(r.model)}</span></h2>
+    <p class="small muted" style="margin-top:0">${esc(t.Prompt)}</p>
+    <div class="bench-checks">${(r.checks || []).map((c) => `<div class="bench-check"><span class="${c.skipped ? "faint" : c.ok ? "ok-t" : "bad-t"}">${c.skipped ? "–" : c.ok ? "✓" : "✗"}</span><div style="flex:1;min-width:0">${esc(c.name)}${c.skipped ? ` <span class="faint small">(skipped: ${esc(c.detail)})</span>` : ""}${!c.ok && !c.skipped && c.detail ? `<pre class="small">${esc(c.detail)}</pre>` : ""}</div></div>`).join("") || `<div class="small muted">Not checked${r.status === "stopped" ? " (the test was stopped)" : ""}.</div>`}</div>
+    <div class="small muted" style="margin-top:12px">${fmtDur(r.seconds || 0)} · ${r.steps} steps · ${r.tokens} tokens written${r.tokPerSec ? ` · ${Math.round(r.tokPerSec)} tokens/s` : ""}${r.problems ? ` · ${r.problems} problem${r.problems === 1 ? "" : "s"}` : ""}</div>
+    ${r.note ? `<div class="banner warn" style="margin:10px 0 0"><div class="spacer small">${esc(r.note)}</div></div>` : ""}
+    <div class="actions"><button class="btn" data-close>Close</button>
+      ${r.projectId ? `<button class="btn" id="bdFolder">Open folder</button><button class="btn" id="bdLog">What it did</button>` : ""}
+      ${st && st.preview ? `<button class="btn primary" id="bdPrev">Try it</button>` : ""}</div>`, () => {
+    const f = $("#bdFolder"); if (f) f.onclick = () => act("open-folder", { id: r.projectId });
+    const p = $("#bdPrev"); if (p) p.onclick = () => act("open-preview", { url: st.preview });
+    const l = $("#bdLog"); if (l) l.onclick = () => benchTranscript(r);
+  });
+}
+
+async function benchTranscript(r) {
+  const s = await act("bench-transcript", { projectId: r.projectId, sessionId: r.sessionId });
+  if (!s) return;
+  const rows = (s.items || []).map((it) => {
+    if (it.kind === "user") return `<div class="bt-row user">${esc(it.text.length > 600 ? it.text.slice(0, 600) + "…" : it.text)}</div>`;
+    if (it.kind === "assistant") return (it.thinking ? `<details class="bt-row think"><summary>Thought${it.thinkMs ? " for " + fmtSecs(it.thinkMs) : ""}</summary><pre>${esc(it.thinking)}</pre></details>` : "") + (it.text ? `<div class="bt-row bubble">${md(it.text)}</div>` : "");
+    if (it.kind === "tool") return `<details class="bt-row tool"><summary>${toolIcon[it.tool] || "•"} ${esc(it.summary || it.tool)} <span class="badge ${it.status === "done" ? "ok" : it.status === "error" || it.status === "blocked" ? "bad" : ""}">${esc(it.status || "")}</span></summary>${it.detail ? `<pre>${esc(it.detail.slice(0, 4000))}</pre>` : ""}${it.output ? `<pre>${esc(it.output.slice(0, 4000))}</pre>` : ""}</details>`;
+    return `<div class="bt-row ${it.kind}">${esc(it.text || "")}</div>`;
+  }).join("");
+  modal(`<h2>What the assistant did</h2><div class="bench-log">${rows}</div><div class="actions"><button class="btn" id="btBack">Back</button><button class="btn primary" data-close>Close</button></div>`, () => {
+    $("#btBack").onclick = () => benchDetail(r);
+  });
+}
+
+function benchReport(run) {
+  const title = (id) => ((bench.tasks || []).find((t) => t.ID === id) || { Title: id }).Title;
+  let s = `# Test bench results (${new Date(run.started).toLocaleString()})\n\n${run.hardware}\nTime limit: ${run.minutes} min per job\n\n| Job | ${run.models.join(" | ")} |\n|---|${run.models.map(() => "---").join("|")}|\n`;
+  for (const t of run.tasks) {
+    s += `| ${title(t)} | ${run.models.map((m) => { const r = run.results.find((x) => x.model === m && x.task === t); return !r || r.status !== "done" ? (r ? r.status : "") : `${r.score}/${r.total} (${fmtDur(r.seconds)}, ${r.steps} steps)`; }).join(" | ")} |\n`;
+  }
+  s += `| **Overall** | ${run.models.map((m) => { const rs = run.results.filter((r) => r.model === m && r.status === "done"); const sc = rs.reduce((a, r) => a + r.score, 0), tot = rs.reduce((a, r) => a + r.total, 0); return tot ? `**${Math.round((sc / tot) * 100)}%**` : "–"; }).join(" | ")} |\n\n## Failed checks\n`;
+  let any = false;
+  for (const r of run.results) for (const c of r.checks || []) if (!c.ok && !c.skipped) { any = true; s += `- **${r.model} / ${title(r.task)}**: ${c.name}${c.detail ? "\n  ```\n  " + c.detail.slice(0, 800).replace(/\n/g, "\n  ") + "\n  ```" : ""}\n`; }
+  if (!any) s += "None.\n";
+  const notes = run.results.filter((r) => r.note);
+  if (notes.length) s += `\n## Notes\n${notes.map((r) => `- ${r.model} / ${title(r.task)}: ${r.note}`).join("\n")}\n`;
+  return s;
+}
+
+// ----- Storage page -----
+async function renderStorage(el) {
+  if (!el.dataset.loaded) el.innerHTML = `<h1>Storage</h1><p class="lead">Loading…</p>`;
+  let r;
+  try { r = await api("/api/action", { action: "storage" }); } catch (e) { return; }
+  el.dataset.loaded = "1";
+  if (page !== "storage") return;
+  const appTotal = r.items.reduce((a, i) => a + i.size, 0);
+  const maxModel = Math.max(1, ...r.models.map((m) => m.size));
+  const gbs = (n) => humanSize(n).replace(" MB", " MB").replace(/ B$/, " B");
+  el.innerHTML = `<h1>Storage</h1><p class="lead">What's using space on your computer, and ways to free some up.</p>
+    <div class="card"><div class="row"><h2 style="margin:0">AI models</h2><span class="spacer"></span><b>${gbs(r.modelsTotal)}</b></div>
+      <p class="small muted" style="margin:4px 0 8px">Stored in <span class="mono">${esc(r.modelsDir)}</span> · ${r.diskFree ? gbs(r.diskFree) + " free on that drive" : ""}</p>
+      ${r.models.length ? r.models.map((m) => `<div class="bar-row"><div style="width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" class="mono">${esc(m.name)}</div>
+        <div style="flex:1"><div class="size-bar" style="width:${Math.max(2, (m.size / maxModel) * 100)}%"></div></div><div style="width:80px;text-align:right">${gbs(m.size)}</div>
+        <button class="btn ghost sm danger" data-delmodel="${esc(m.name)}">Delete</button></div>`).join("") : `<div class="small muted">${S.ollama.running ? "No models downloaded." : "Start the AI engine to see your models."}</div>`}
+    </div>
+    <div class="section card"><div class="row"><h2 style="margin:0">This app's data</h2><span class="spacer"></span><b>${gbs(appTotal)}</b></div>
+      <p class="small muted" style="margin:4px 0 8px">Stored in <span class="mono">${esc(r.dataDir)}</span></p>
+      ${r.items.map((i) => `<div class="bar-row"><div style="flex:1"><div style="font-weight:600">${esc(i.label)}</div><div class="small muted">${esc(i.desc)}</div></div>
+        <div style="width:80px;text-align:right">${gbs(i.size)}</div><div style="width:240px;text-align:right">${cleanButtons(i.key, i.size)}</div></div>`).join("")}
+    </div>
+    <div class="section card"><h2>Undo backups</h2>
+      <div class="setting"><div class="setting-body"><div class="setting-title">Keep undo backups for</div><div class="setting-text">Older backups are removed automatically every day. After that, those older changes can't be undone.</div></div>
+        <div class="seg">${[[7, "7 days"], [30, "30 days"], [90, "90 days"], [-1, "Forever"]].map(([v, l]) => `<button data-undodays="${v}" class="${r.undoDays === v ? "on" : ""}">${l}</button>`).join("")}</div></div>
+      ${r.projects.length ? `<div style="margin-top:6px">${r.projects.map((p) => `<div class="bar-row"><div style="flex:1;font-weight:600">${esc(p.name)}</div>
+        <div class="small muted" style="width:260px">Backups ${gbs(p.checkpoints)} · Sessions ${gbs(p.sessions)} · Log ${gbs(p.activity)}</div>
+        <button class="btn ghost sm" data-clean="checkpoints-all" data-pid="${esc(p.id)}" ${p.checkpoints ? "" : "disabled"}>Clear backups</button></div>`).join("")}</div>` : ""}
+      ${r.projects.some((p) => p.name === "(removed project)") ? `<div class="row" style="margin-top:12px"><span class="small muted spacer">Some data belongs to projects you've removed from the list.</span><button class="btn sm" data-clean="removed-projects">Clean up removed projects</button></div>` : ""}
+    </div>`;
+  el.querySelectorAll("[data-delmodel]").forEach((b) => (b.onclick = async () => {
+    if (await confirmBox(`Delete ${b.dataset.delmodel}?`, "You can download it again later (unless offline mode is on).", "Delete", true)) { await act("delete-model", { model: b.dataset.delmodel }, "Deleted"); renderStorage(el); }
+  }));
+  el.querySelectorAll("[data-clean]").forEach((b) => (b.onclick = async () => {
+    const what = b.dataset.clean;
+    const warn = { "checkpoints-all": "Changes made before now can no longer be undone.", "checkpoints-old": "Changes older than a week can no longer be undone.", "sessions-old": "Assistant sessions not used for 90 days are deleted.", activity: "The activity history is deleted.", "manual-backups": "\"Undo my save\" won't be available for earlier saves.", "opencode-window": "OpenCode's window will start fresh next time.", "removed-projects": "Backups, sessions and logs of projects no longer in your list are deleted. The project folders themselves aren't touched." }[what] || "";
+    if (!(await confirmBox("Free up space?", warn, "Clean up", true))) return;
+    const res = await act("storage-clean", { what, projectId: b.dataset.pid || "" });
+    if (res) { toast(`Freed ${res.freedText}`); renderStorage(el); }
+  }));
+  el.querySelectorAll("[data-undodays]").forEach((b) => (b.onclick = async () => { await act("settings", { undoDays: +b.dataset.undodays }, "Saved"); renderStorage(el); }));
+}
+function cleanButtons(key, size) {
+  const b = (what, label) => `<button class="btn ghost sm" data-clean="${what}" ${size ? "" : "disabled"}>${label}</button>`;
+  return { checkpoints: b("checkpoints-old", "Older than a week") + b("checkpoints-all", "Clear all"), sessions: b("sessions-old", "Unused 90+ days"), "manual-backups": b("manual-backups", "Clear"), activity: b("activity", "Clear"), "opencode-window": b("opencode-window", "Clear") }[key] || "";
+}
+
+function lastAssistantId(items) {
+  for (let i = items.length - 1; i >= 0; i--) { if (items[i].kind === "user") return null; if (items[i].kind === "assistant") return items[i].id; }
+  return null;
+}
+
+async function editNotes(projectId) {
+  const pr = S.config.projects.find((x) => x.id === projectId);
+  if (!pr) return toast("Pick a project first", true);
+  modal(`<h2>Notes for ${esc(pr.name)}</h2>
+    <p>The assistant reads these at the start of every message in this project. Good things to put here: what the project is, how to run it, the language or tools to use, and anything it should never touch.</p>
+    <textarea id="mNotes" style="width:100%;height:220px;padding:10px;border-radius:9px;border:1px solid var(--line);background:var(--panel);font:inherit" placeholder="e.g.\nThis is a Pygame game. Run it with: python main.py\nUse Python 3.12 and keep everything in the src folder.\nNever change the files in assets/.">${esc(pr.notes || "")}</textarea>
+    <p class="small faint" style="margin:8px 0 0">Tip: an AGENTS.md file in the project folder is read too, if you have one.</p>
+    <h3 style="margin:16px 0 4px">How to check changes <span class="small faint" style="font-weight:normal">(optional)</span></h3>
+    <p class="small muted" style="margin:0 0 6px">With Auto-check on, the app checks the files the assistant changed. By default it does quick offline syntax checks (Python, JavaScript, TypeScript, Go, JSON). Put a command here to use instead, e.g. <code>npm test</code> or <code>pytest -q</code>. Keep it quick: it runs after every request.</p>
+    <input type="text" id="mCheck" style="width:100%" placeholder="Leave empty for the automatic checks" value="${esc(pr.checkCommand || "")}">
+    <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="mSaveNotes">Save</button></div>`, (close) => {
+    $("#mSaveNotes").onclick = async () => {
+      if ((pr.checkCommand || "") !== $("#mCheck").value.trim() && !(await act("project-check", { projectId, on: !pr.noAutoCheck, command: $("#mCheck").value.trim() }))) return;
+      const ok = await act("project-notes", { projectId, notes: $("#mNotes").value }, "Notes saved"); if (ok) { close(); refresh(); }
+    };
+  });
+}
+
+function uniqCount(turns, from) {
+  const set = new Set();
+  for (const t of turns || []) if (t.n >= from && !t.undone) for (const f of t.files || []) set.add(f);
+  return set.size;
+}
+
+async function undoFrom(n) {
+  const files = new Set();
+  for (const t of code.state.turns || []) if (t.n >= n && !t.undone) for (const f of t.files || []) files.add(f);
+  if (!files.size) return;
+  const ok = await confirmBox(n === 1 ? "Undo all changes from this session?" : "Undo changes from here on?",
+    `The project goes back to how it was before ${n === 1 ? "this session" : "that message"}, including changes made by commands the assistant ran. Files: ${[...files].join(", ")}. Edits you made yourself since then are undone too. Installed packages (node_modules, .venv) stay.`, "Undo");
+  if (!ok) return;
+  const r = await act("agent-undo", { projectId: code.project, fromTurn: n });
+  if (r) { toast(`Restored ${r.restored.length} file${r.restored.length === 1 ? "" : "s"}`); code.version = -1; pollCode(true); }
+}
+
+// --- workspace: files, viewer, preview, run ---
+Object.assign(code, { tree: {}, open: new Set([""]), treeLoaded: false, viewer: null, tab: "file", file: null, previewUrl: "", run: null, runTimer: null, lastChange: "" });
+
+function resetWorkspace() {
+  code.tree = {}; code.open = new Set([""]); code.treeLoaded = false; code.file = null; code.previewUrl = ""; code.run = null; code.showActivity = false; code.activity = [];
+  closeViewer();
+  if (code.project) loadTree("");
+}
+
+function wireWorkspace() {
+  $("#treeRefresh").onclick = () => refreshTree();
+  $("#treeHide").onclick = () => showFiles(false);
+  $("#treeShow").onclick = () => showFiles(true);
+  $("#runBtn").onclick = () => runProject();
+  $("#runEdit").onclick = () => editRunCommand();
+  $("#codeUndo").onclick = () => undoFrom(1);
+  $("#codeHistory").onclick = () => showHistory();
+  $("#codeNotes").onclick = () => editNotes(code.project);
+  $("#codeProtect").onclick = () => editProtection(code.project);
+  $("#codeActivity").onclick = () => openActivity();
+  $("#codePlan").checked = localStorage.getItem("planFirst") === "1";
+  $("#codePlan").onchange = (e) => localStorage.setItem("planFirst", e.target.checked ? "1" : "0");
+  $("#codeCheck").onchange = async (e) => { if (code.project) { await act("project-check", { projectId: code.project, on: e.target.checked }); refresh(); } };
+  $("#tree").addEventListener("click", (e) => {
+    const r = e.target.closest(".tree-row");
+    if (!r) return;
+    if (r.dataset.dir) {
+      const p = r.dataset.path;
+      if (code.open.has(p)) code.open.delete(p); else { code.open.add(p); if (!code.tree[p]) loadTree(p); }
+      drawTree();
+    } else openFile(r.dataset.path);
+  });
+  if (window.innerWidth < 1000) showFiles(false);
+}
+
+function showFiles(on) {
+  $("#filesPane").hidden = !on;
+  $("#treeShow").hidden = on;
+}
+
+async function loadTree(path) {
+  if (!code.project) return;
+  try {
+    code.tree[path] = await api("/api/action", { action: "files-list", projectId: code.project, path });
+    if (path === "") code.treeLoaded = true;
+  } catch (e) { code.tree[path] = []; }
+  drawTree();
+}
+
+async function refreshTree() {
+  const dirs = [...code.open];
+  for (const d of dirs) await loadTree(d);
+}
+
+function changedFiles() {
+  const set = new Set();
+  for (const t of (code.state && code.state.turns) || []) if (!t.undone) for (const f of t.files || []) set.add(f);
+  return set;
+}
+
+function drawTree() {
+  const box = $("#tree");
+  if (!box) return;
+  const changed = changedFiles();
+  const rows = [];
+  const walk = (path, depth) => {
+    for (const e of code.tree[path] || []) {
+      const pad = 6 + depth * 14;
+      if (e.dir) {
+        const open = code.open.has(e.path);
+        rows.push(`<div class="tree-row ${e.skipped ? "skipped" : ""}" data-dir="1" data-path="${esc(e.path)}" style="padding-left:${pad}px"><span class="tw">${open ? "▾" : "▸"}</span><span class="nm">📁 ${esc(e.name)}</span>${e.hidden ? "🙈" : e.locked ? "🔒" : ""}</div>`);
+        if (open) walk(e.path, depth + 1);
+      } else {
+        rows.push(`<div class="tree-row ${code.file === e.path ? "on" : ""}" data-path="${esc(e.path)}" style="padding-left:${pad}px" title="${esc(e.path)} · ${esc(humanSize(e.size))}"><span class="tw"></span><span class="nm">${fileIcon(e.name)} ${esc(e.name)}</span>${e.hidden ? '<span title="Hidden from the assistant">🙈</span>' : e.locked ? '<span title="The assistant can\'t change this">🔒</span>' : ""}${changed.has(e.path) ? '<span class="chg" title="Changed by the assistant"></span>' : ""}</div>`);
+      }
+    }
+  };
+  walk("", 0);
+  box.innerHTML = rows.length ? rows.join("") : `<div class="small faint" style="padding:8px">${code.treeLoaded ? "This folder is empty. Ask the assistant to create something!" : "Loading…"}</div>`;
+}
+
+const humanSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(1) + " GB");
+function fileIcon(name) {
+  const e = (name.split(".").pop() || "").toLowerCase();
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp"].includes(e)) return "🖼";
+  if (["html", "htm"].includes(e)) return "🌐";
+  if (["md", "txt"].includes(e)) return "📝";
+  if (["json", "yml", "yaml", "toml", "ini", "cfg"].includes(e)) return "⚙";
+  return "📄";
+}
+
+// called after each transcript update
+function onWorkspaceChange(st) {
+  const sig = JSON.stringify((st.turns || []).map((t) => [t.n, t.files, t.undone])) + "|" + (st.items || []).filter((i) => i.tool === "run_command" && i.status === "done").length;
+  if (sig === code.lastChange) return;
+  const first = code.lastChange === "";
+  code.lastChange = sig;
+  if (first) { drawTree(); return; }
+  clearTimeout(code.changeTimer);
+  code.changeTimer = setTimeout(async () => {
+    await refreshTree();
+    if (code.viewer && code.tab === "file" && code.file && code.editing !== code.file) openFile(code.file, true);
+    else if (code.editing && changedFiles().has(code.editing)) toast("The assistant changed the file you're editing. Saving now would be refused; copy your edits first.", true);
+    if (code.viewer && code.tab === "preview") reloadPreview();
+  }, 500);
+}
+
+function openViewer(tab) {
+  const v = $("#viewer");
+  if (!v) return;
+  v.hidden = false;
+  code.viewer = true;
+  code.tab = tab;
+  if (window.innerWidth < 1650) showFiles(false);
+  drawViewer();
+}
+function closeViewer() {
+  const v = $("#viewer");
+  if (v) v.hidden = true;
+  code.viewer = false;
+  clearTimeout(code.runTimer);
+}
+
+function drawViewer() {
+  const tabs = [];
+  if (code.file) tabs.push(["file", "📄 " + code.file.split("/").pop()]);
+  if (code.previewUrl) tabs.push(["preview", "🌐 Preview"]);
+  if (code.run) tabs.push(["run", (code.run.running ? "● " : "") + "▶ Run"]);
+  if (code.showActivity) tabs.push(["activity", "📜 Activity"]);
+  $("#vTabs").innerHTML = tabs.map(([k, l]) => `<button class="tab ${code.tab === k ? "on" : ""}" data-tab="${k}">${esc(l)}</button>`).join("") + `<span class="spacer"></span><button class="btn ghost sm" id="vClose" title="Close">✕</button>`;
+  $("#vTabs").querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { code.tab = b.dataset.tab; drawViewer(); }));
+  $("#vClose").onclick = closeViewer;
+  if (code.tab === "file") drawFileTab();
+  else if (code.tab === "preview") drawPreviewTab();
+  else if (code.tab === "activity") drawActivityTab();
+  else drawRunTab();
+}
+
+async function openFile(path, quiet) {
+  if (code.editing && code.editing !== path && !quiet) {
+    const ed = $("#editor");
+    if (ed && ed.value !== code.fileView.text.replace(/\r\n/g, "\n") && !(await confirmBox("Discard your edits?", `You have unsaved changes in ${code.editing}.`, "Discard", true))) return;
+    code.editing = null;
+  }
+  code.file = path;
+  let v;
+  try { v = await api("/api/action", { action: "file-read", projectId: code.project, path }); }
+  catch (e) { if (!quiet) toast(e.message, true); return; }
+  code.fileView = v;
+  if (!quiet || code.tab !== "file") openViewer("file"); else drawViewer();
+  drawTree();
+}
+
+function drawFileTab() {
+  const v = code.fileView;
+  if (!v) return;
+  if (code.editing === v.path) return drawEditor(v);
+  const canEdit = !v.image && !v.binary && !v.truncated;
+  $("#vTool").innerHTML = `<span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(v.path)}">${esc(v.path)}</span>
+    <span class="faint">${humanSize(v.size)}</span>
+    ${code.savedPath === v.path ? `<button class="btn ghost sm" id="vUndoSave" title="Go back to the version before your last save">↶ Undo my save</button>` : ""}
+    ${canEdit ? `<button class="btn sm" id="vEdit">✎ Edit</button>` : ""}
+    ${v.html ? `<button class="btn sm" id="vPrev">Preview</button>` : ""}
+    <button class="btn sm" id="vAsk" title="Mention this file in your next message">Ask about this</button>
+    <button class="btn sm" id="vLock" title="Stop the assistant changing this file">🔒</button>`;
+  $("#vLock").onclick = () => editProtection(code.project, v.path);
+  const ve = $("#vEdit"); if (ve) ve.onclick = () => { code.editing = v.path; drawViewer(); };
+  const vu = $("#vUndoSave"); if (vu) vu.onclick = async () => {
+    const r = await act("file-restore", { projectId: code.project, path: v.path }, "Went back to the earlier version");
+    if (r) { code.savedPath = null; code.fileView = r; drawViewer(); }
+  };
+  const body = $("#vBody");
+  if (v.image) body.innerHTML = `<div style="padding:16px;text-align:center;background:repeating-conic-gradient(#8881 0 25%, transparent 0 50%) 0 0/16px 16px"><img src="${esc(v.preview)}" style="max-width:100%"></div>`;
+  else if (v.binary) body.innerHTML = `<div class="empty">This file isn't text, so it can't be shown here.</div>`;
+  else body.innerHTML = `<div class="codeview">${v.text.replace(/\r\n/g, "\n").split("\n").map((l) => `<div>${esc(l) || " "}</div>`).join("")}</div>${v.truncated ? `<div class="small muted" style="padding:8px 12px">Only the first 1 MB is shown.</div>` : ""}`;
+  const vp = $("#vPrev"); if (vp) vp.onclick = () => openPreview(v.preview);
+  $("#vAsk").onclick = () => { const ta = $("#codeIn"); ta.value = (ta.value ? ta.value + " " : "") + `In ${v.path}, `; ta.focus(); };
+}
+
+function drawEditor(v) {
+  $("#vTool").innerHTML = `<span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Editing ${esc(v.path)}</span>
+    <span class="faint small">Ctrl+S to save</span>
+    <button class="btn sm" id="eCancel">Cancel</button><button class="btn primary sm" id="eSave">Save</button>`;
+  $("#vBody").innerHTML = `<textarea id="editor" spellcheck="false" style="width:100%;height:100%;border:0;outline:none;resize:none;padding:10px 14px;font-family:'Cascadia Mono',Consolas,monospace;font-size:12.5px;line-height:1.5;background:var(--panel);color:var(--text);tab-size:4;white-space:pre;overflow:auto"></textarea>`;
+  const ed = $("#editor");
+  ed.value = v.text.replace(/\r\n/g, "\n");
+  ed.focus();
+  const save = async () => {
+    const btn = $("#eSave"); btn.disabled = true;
+    const r = await act("file-write", { projectId: code.project, path: v.path, content: ed.value, modified: v.modified });
+    btn.disabled = false;
+    if (r) { code.editing = null; code.savedPath = v.path; code.fileView = r; toast("Saved " + v.path); drawViewer(); refreshTree(); if (code.previewUrl) reloadPreview(); }
+  };
+  ed.onkeydown = (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
+    else if (e.key === "Tab") { e.preventDefault(); const a = ed.selectionStart, b = ed.selectionEnd; ed.setRangeText("    ", a, b, "end"); }
+  };
+  $("#eSave").onclick = save;
+  $("#eCancel").onclick = async () => {
+    if (ed.value !== v.text.replace(/\r\n/g, "\n") && !(await confirmBox("Discard your edits?", "Your changes to this file haven't been saved.", "Discard", true))) return;
+    code.editing = null; drawViewer();
+  };
+}
+
+function openPreview(url) {
+  code.previewUrl = url;
+  openViewer("preview");
+}
+function reloadPreview() {
+  act("preview-errors-clear", { projectId: code.project }); code.pErrSeq = -1; drawPreviewErrors([]);
+  const f = $("#vBody iframe");
+  if (f) f.src = code.previewUrl + (code.previewUrl.includes("?") ? "&" : "?") + "_r=" + Date.now();
+}
+function drawPreviewTab() {
+  const isLocalServer = !/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\//.test(code.previewUrl);
+  $("#vTool").innerHTML = `<span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(isLocalServer ? code.previewUrl : "Preview: " + decodeURIComponent(code.previewUrl.split("/").slice(5).join("/")))}</span>
+    <button class="btn sm" id="pReload">⟳ Reload</button><button class="btn sm" id="pOpen">Open in browser</button>`;
+  $("#vBody").innerHTML = `<div id="pErrs" class="perr" hidden></div><iframe sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads" src="${esc(code.previewUrl)}"></iframe>`;
+  $("#pReload").onclick = reloadPreview;
+  if (!isLocalServer) { act("preview-errors-clear", { projectId: code.project }); code.pErrSeq = -1; pollPreviewErrors(); }
+  $("#pOpen").onclick = () => act(isLocalServer ? "open-local-url" : "open-preview", { url: code.previewUrl });
+}
+
+// Errors the page reports while it runs in the preview.
+async function pollPreviewErrors() {
+  clearTimeout(code.pErrTimer);
+  if (page !== "code" || !code.viewer || code.tab !== "preview") return;
+  try {
+    const r = await api("/api/action", { action: "preview-errors", projectId: code.project });
+    if (r.seq !== code.pErrSeq) { code.pErrSeq = r.seq; code.pErrText = r.text; drawPreviewErrors(r.errors); }
+  } catch (e) {}
+  code.pErrTimer = setTimeout(pollPreviewErrors, 1500);
+}
+function drawPreviewErrors(errs) {
+  const box = $("#pErrs");
+  if (!box) return;
+  box.hidden = !errs.length;
+  if (!errs.length) { box.innerHTML = ""; return; }
+  const n = errs.reduce((t, e) => t + e.count, 0);
+  box.innerHTML = `<div class="perr-head"><b>⚠ ${errs.length === 1 ? "1 problem" : errs.length + " problems"} on this page</b>${n > errs.length ? `<span class="faint small">&nbsp;(${n} times)</span>` : ""}<span class="spacer"></span>
+      <button class="btn ghost sm" id="pErrMore">Details</button><button class="btn primary sm" id="pErrFix">Ask the assistant to fix this</button></div>
+    <div class="perr-list" hidden>${errs.map((e) => `<div><span class="badge ${e.kind === "console" ? "warn" : "bad"}">${esc({ error: "Error", rejection: "Promise", console: "Console", resource: "Missing file" }[e.kind] || e.kind)}</span> ${esc(e.message)}${e.source ? ` <span class="faint mono">${esc(e.source)}${e.line ? ":" + e.line : ""}</span>` : ""}</div>`).join("")}</div>`;
+  $("#pErrMore").onclick = () => { const l = box.querySelector(".perr-list"); l.hidden = !l.hidden; };
+  $("#pErrFix").onclick = () => {
+    if (code.state && code.state.running) return toast("The assistant is busy. Wait for it or press Stop.", true);
+    sendCode({ text: "The page in the preview shows these errors. Please find the cause and fix it:\n\n" + code.pErrText, plan: false });
+  };
+}
+
+// --- run ---
+async function fetchRun() {
+  try { code.run = await api("/api/action", { action: "run-state", projectId: code.project }); } catch (e) {}
+  return code.run;
+}
+
+async function startRun(command) {
+  let r = await act("run-start", { projectId: code.project, command });
+  if (r && r.confirm) {
+    const block = r.level === "block";
+    const ok = await confirmBox(block ? "This command is dangerous" : "Run this command?", `${r.confirm}\n\n${command}${block ? "\n\nThe assistant is never allowed to run this. Only continue if you're completely sure." : ""}`, block ? "I understand, run it" : "Run it", true);
+    if (!ok) return false;
+    r = await act("run-start", { projectId: code.project, command, confirmed: true });
+  }
+  if (r && !r.confirm) { await fetchRun(); openViewer("run"); pollRun(); return true; }
+  return false;
+}
+
+async function runProject() {
+  if (!code.project) return toast("Pick a project first", true);
+  const st = await fetchRun();
+  if (st.running) { await act("run-stop", { projectId: code.project }); setTimeout(pollRun, 300); return; }
+  let cmd = st.command;
+  if (!cmd && st.preview) { openPreview(st.preview); return; }
+  if (!cmd) { cmd = await editRunCommand(true); if (!cmd) return; }
+  await startRun(cmd);
+}
+
+async function editRunCommand(silent) {
+  const st = await fetchRun();
+  const sug = (st.suggested || []).filter((x) => x !== st.command);
+  const cmd = await promptBox("How do you run this project?", `This is the command typed to start it, run inside the project folder.${sug.length ? " Suggestions: " + sug.slice(0, 4).join(" · ") : ""}${st.preview ? " (Leave it empty to just preview index.html.)" : ""}`, "e.g. python main.py", silent ? "Run" : "Save", st.command || sug[0] || "");
+  if (cmd === null) return null;
+  if (!silent) await startRun(cmd);
+  return cmd;
+}
+
+async function pollRun() {
+  clearTimeout(code.runTimer);
+  if (page !== "code" || !code.viewer) return;
+  const before = code.run && code.run.seq;
+  await fetchRun();
+  const rb = $("#runBtn");
+  if (rb) rb.textContent = code.run.running ? "■ Stop" : "▶ Run";
+  if (code.tab === "run" && code.run.seq !== before) drawRunTab();
+  drawViewerTabsOnly();
+  if (code.run.running) code.runTimer = setTimeout(pollRun, 700);
+}
+function drawViewerTabsOnly() { const t = $("#vTabs .tab[data-tab=run]"); if (t) t.textContent = (code.run.running ? "● " : "") + "▶ Run"; }
+
+function drawRunTab() {
+  const r = code.run;
+  if (!r) return;
+  const failed = !r.running && r.ended && (r.exitCode !== 0 || /Traceback|Error:|error:|Exception|ERR!/.test(r.output.slice(-6000)));
+  $("#vTool").innerHTML = `<span class="mono" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.command || "")}</span>
+    ${r.running ? `<span class="badge ok">● Running</span><button class="btn sm" id="rStop">Stop</button>` : `<button class="btn sm" id="rAgain">▶ Run again</button>`}
+    ${(r.urls || []).slice(0, 2).map((u) => `<button class="btn sm" data-url="${esc(u)}">Open ${esc(u.replace(/^https?:\/\//, ""))}</button>`).join("")}
+    ${failed ? `<button class="btn primary sm" id="rFix">Ask the assistant to fix this</button>` : ""}`;
+  const body = $("#vBody");
+  const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  body.innerHTML = `<pre class="runout">${esc(r.output || "")}</pre>`;
+  if (atBottom || r.running) body.scrollTop = body.scrollHeight;
+  const rs = $("#rStop"); if (rs) rs.onclick = async () => { await act("run-stop", { projectId: code.project }); setTimeout(pollRun, 300); };
+  const ra = $("#rAgain"); if (ra) ra.onclick = () => startRun(r.command);
+  $("#vTool").querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => openPreview(b.dataset.url)));
+  const rf = $("#rFix");
+  if (rf) rf.onclick = () => {
+    const tail = r.output.split("\n").slice(-60).join("\n").slice(-5000);
+    $("#codeIn").value = `When I run \`${r.command}\` I get this:\n\`\`\`\n${tail}\n\`\`\`\nPlease find the cause and fix it.`;
+    sendCode();
+  };
+}
+
+// --- history ---
+async function showHistory() {
+  const list = (await act("agent-sessions", { projectId: code.project })) || [];
+  const cur = code.state && code.state.sessionId;
+  modal(`<h2>Past sessions</h2><p>Your conversations with the assistant in this project are saved automatically.</p>
+    <div style="max-height:360px;overflow:auto">${list.length ? list.map((x) => `<div class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <div class="spacer" style="min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.title || "Untitled")}${x.id === cur ? ' <span class="badge star">Open</span>' : ""}</div>
+      <div class="small muted">${new Date(x.updated).toLocaleString()} · ${x.changes} file change${x.changes === 1 ? "" : "s"}</div></div>
+      ${x.id === cur ? "" : `<button class="btn sm" data-load="${esc(x.id)}">Open</button>`}<button class="btn ghost sm danger" data-del="${esc(x.id)}">Delete</button></div>`).join("") : `<div class="muted">No saved sessions yet.</div>`}</div>
+    <div class="actions"><button class="btn" data-close>Close</button></div>`, (close) => {
+    $("#modalBox").querySelectorAll("[data-load]").forEach((b) => (b.onclick = async () => { close(); if (await act("agent-load", { projectId: code.project, sessionId: b.dataset.load })) { code.version = -1; code.lastChange = ""; pollCode(true); } }));
+    $("#modalBox").querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+      if (!(await confirmBox("Delete this session?", "The conversation and its undo history are removed. Your files aren't changed.", "Delete", true))) return showHistory();
+      await act("agent-delete-session", { projectId: code.project, sessionId: b.dataset.del });
+      code.version = -1; pollCode(true); showHistory();
+    }));
+  });
+}
+
+async function sendCode(opts) {
+  const ta = $("#codeIn");
+  const text = (opts && opts.text) || ta.value.trim();
+  if (!text || !code.project) return;
+  if (!S.ollama.running) return toast("Start the AI engine first (Health page)", true);
+  if (!S.models.length) return toast("Download a model first (Models page)", true);
+  const plan = opts && "plan" in opts ? opts.plan : $("#codePlan") && $("#codePlan").checked;
+  const r = await act("agent-send", { projectId: code.project, model: code.model, message: text, approval: code.approval, plan });
+  if (r) { if (!(opts && opts.text)) { ta.value = ""; ta.style.height = "auto"; } code.state = r; code.version = r.version; drawCode(); $("#codeScroll").scrollTop = 1e9; pollCode(); }
+}
+
+// ----- drag and drop -----
+const SKIP_DIRS = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build", ".next", "target", "bin", "obj"]);
+async function collectDrop(dt) {
+  const out = [];
+  const walk = async (entry, prefix) => {
+    if (out.length >= 2000) return;
+    if (entry.isFile) {
+      const file = await new Promise((res, rej) => entry.file(res, rej)).catch(() => null);
+      if (file) out.push({ file, path: prefix + file.name });
+    } else if (entry.isDirectory) {
+      if (SKIP_DIRS.has(entry.name)) return;
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res) => reader.readEntries(res, () => res([])));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e, prefix + entry.name + "/");
+      }
+    }
+  };
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (entries.length) for (const e of entries) await walk(e, "");
+  else for (const f of dt.files) out.push({ file: f, path: f.name });
+  return out;
+}
+
+function looksText(name) { return !/\.(png|jpe?g|gif|webp|ico|bmp|mp[34]|wav|ogg|zip|7z|rar|gz|exe|dll|so|dylib|pdf|docx?|xlsx?|pptx?|psd|bin|dat|iso|ttf|otf|woff2?)$/i.test(name); }
+
+async function attachFiles(items) {
+  let total = chat.attached.reduce((a, f) => a + f.text.length, 0), skipped = 0;
+  for (const it of items) {
+    if (!looksText(it.path) || it.file.size > 300000 || total > 400000) { skipped++; continue; }
+    const text = await it.file.text();
+    if (text.includes("\u0000")) { skipped++; continue; }
+    chat.attached.push({ path: it.path, text }); total += text.length;
+  }
+  drawAttached();
+  if (skipped) toast(`${skipped} file${skipped > 1 ? "s were" : " was"} skipped (not text, or too big for a chat)`);
+}
+function drawAttached() {
+  const box = $("#chatFiles");
+  if (!box) return;
+  box.innerHTML = chat.attached.map((f, i) => `<span class="badge info">📎 ${esc(f.path)} <button class="link" data-unattach="${i}" style="color:inherit">✕</button></span>`).join("");
+  box.querySelectorAll("[data-unattach]").forEach((b) => (b.onclick = () => { chat.attached.splice(+b.dataset.unattach, 1); drawAttached(); }));
+}
+
+async function copyIntoProject(projectId, items) {
+  const p = S.config.projects.find((x) => x.id === projectId);
+  if (!p) return;
+  let ok = 0, skipped = 0, failed = 0;
+  toast(`Copying ${items.length} file${items.length > 1 ? "s" : ""} into ${p.name}…`);
+  for (const it of items) {
+    try {
+      const r = await fetch(`/api/upload?project=${encodeURIComponent(projectId)}&path=${encodeURIComponent(it.path)}`, { method: "POST", headers: { "X-AICM-Token": TOKEN }, body: it.file });
+      const j = await r.json();
+      if (!r.ok) failed++; else if (j.skipped) skipped++; else ok++;
+    } catch (e) { failed++; }
+  }
+  toast(`Copied ${ok} file${ok === 1 ? "" : "s"} into ${p.name}${skipped ? `, ${skipped} already there (kept yours)` : ""}${failed ? `, ${failed} failed` : ""}`, failed > 0);
+}
+
+function dropHelp(items) {
+  const projs = S.config.projects;
+  modal(`<h2>Working on a folder</h2>
+    <p>Windows doesn't tell apps <i>where</i> a dropped folder is, so it can't be opened in place from here. To work on a folder where it is:</p>
+    <ul class="small" style="margin:0 0 12px;padding-left:20px;color:var(--muted)">
+      <li>Right-click it in File Explorer → <b>Code with local AI</b>${S.config.explorerMenu ? "" : " (turn this on in Settings)"}</li>
+      <li>Or drag it onto the app's <b>desktop icon</b></li>
+      <li>Or in Explorer, select it, press <b>Ctrl+Shift+C</b> (copy as path) and paste below</li></ul>
+    <div class="row"><input type="text" id="mPath" placeholder="Paste a folder path" style="flex:1"><button class="btn primary" id="mOpen">Open</button></div>
+    ${projs.length ? `<p style="margin:16px 0 6px">Or copy the ${items.length} dropped file${items.length > 1 ? "s" : ""} into a project:</p>
+    <div class="row"><select id="mProj" style="flex:1">${projs.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select><button class="btn" id="mCopy">Copy in</button></div>` : ""}
+    <div class="actions"><button class="btn" data-close>Close</button></div>`, (close) => {
+    $("#mOpen").onclick = async () => { const v = $("#mPath").value.trim(); if (!v) return; close(); let r = await act("open-path", { path: v }); if (r && r.riskyFolder) r = await confirmRiskyFolder(r.riskyFolder, r.path); if (r && r.id) { ui.project = r.id; localStorage.setItem("proj", r.id); go("home"); } };
+    const mc = $("#mCopy"); if (mc) mc.onclick = () => { close(); copyIntoProject($("#mProj").value, items); };
+  });
+}
+
+document.addEventListener("dragover", (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+document.addEventListener("drop", async (e) => {
+  e.preventDefault(); // otherwise the window would navigate away to the file
+  if (!S || !e.dataTransfer || !e.dataTransfer.items.length) return;
+  const target = e.target.closest && e.target.closest("[data-dropproj]");
+  const items = await collectDrop(e.dataTransfer);
+  if (!items.length) return;
+  if (page === "chat") return attachFiles(items);
+  if (page === "code" && code.project) {
+    await copyIntoProject(code.project, items);
+    const ta = $("#codeIn");
+    if (ta) { const names = items.slice(0, 20).map((i) => i.path).join(", "); ta.value = (ta.value ? ta.value + "\n" : "") + `I added these files to the project: ${names}${items.length > 20 ? ` and ${items.length - 20} more` : ""}. `; ta.focus(); }
+    return;
+  }
+  if (target) return copyIntoProject(target.dataset.dropproj, items);
+  dropHelp(items);
+});
+
+refresh();
+pollJobs();
