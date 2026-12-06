@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.1
+
+- **Mynah's voice engine is always in Settings → Voice** (it was hidden unless Mynah happened to be running). If Mynah isn't running, your pick is saved in Mynah's settings and it starts with it next time. If your Mynah is too old for Turbo, it says so and points to Update Mynah.
+- **⑂ Branch** under any message: a new chat with everything up to that message, the same characters, voices, model and summary. The original chat isn't changed.
+- **⋯ → New chat with the same characters**: start fresh with the same cast and voices (their opening messages included).
+
 ## 1.8.0
 
 - **Real laughs, sighs and gasps**: with Mynah's **Chatterbox Turbo** engine, replies can include sounds: [laugh] [chuckle] [sigh] [gasp] [cough] [groan] [sniff] [shush] [clear throat]. Your cloned voice really laughs. The AI is told about them only while Turbo is on; written actions like *laughs* or (sighs) are turned into real sounds too. On screen they show as small chips (😄 laugh). Windows voices and other engines leave them out instead of reading them as words.

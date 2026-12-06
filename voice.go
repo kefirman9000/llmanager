@@ -70,6 +70,10 @@ type VoiceInfo struct {
 	CanStart    bool         `json:"canStart"`    // we can start it in the background
 	FolderVoice []string     `json:"folderVoice"` // voices saved in the folder (even when not running)
 	CanListen   bool         `json:"canListen"`   // Mynah 1.4+: speech to text
+	HasEngines  bool         `json:"hasEngines"`  // Mynah 1.5+: Chatterbox / Turbo / Qwen3-TTS
+	CanSwitch   bool         `json:"canSwitch"`   // Mynah 1.5.1+: this app can switch the engine while Mynah runs
+	Engine      string       `json:"engine"`      // the engine Mynah uses (or will use when it starts)
+	QwenReady   bool         `json:"qwenReady"`   // Qwen3-TTS installed (install-qwen.bat)
 	Place       string       `json:"place"`       // auto | gpu | cpu
 	SaveWAV     bool         `json:"saveWav"`
 }
@@ -204,6 +208,11 @@ func (a *App) voiceInfo() VoiceInfo {
 		v.CanStart = v.Installed && !v.TooOld
 		_, err = os.Stat(filepath.Join(v.Dir, "stt.py"))
 		v.CanListen = err == nil
+		v.HasEngines = !versionLess(v.Version, "1.5.0")
+		v.CanSwitch = !versionLess(v.Version, "1.5.1")
+		v.Engine = mynahSavedEngine(v.Dir)
+		_, err = os.Stat(filepath.Join(v.Dir, ".venv-qwen"))
+		v.QwenReady = err == nil
 		if es, err := os.ReadDir(filepath.Join(v.Dir, "voices")); err == nil {
 			for _, e := range es {
 				if _, err := os.Stat(filepath.Join(v.Dir, "voices", e.Name(), "reference.wav")); err == nil {
@@ -212,7 +221,65 @@ func (a *App) voiceInfo() VoiceInfo {
 			}
 		}
 	}
+	if v.Mynah != nil && v.Mynah.Engine != "" {
+		v.Engine = v.Mynah.Engine
+	}
 	return v
+}
+
+var mynahEngines = []string{"Chatterbox", "Chatterbox Turbo", "Qwen3-TTS"}
+
+// mynahSavedEngine is the engine Mynah will load: the one picked last (settings.json).
+func mynahSavedEngine(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	var st struct {
+		Engine string `json:"engine"`
+	}
+	if err == nil && json.Unmarshal(b, &st) == nil {
+		for _, e := range mynahEngines {
+			if e == st.Engine {
+				return e
+			}
+		}
+	}
+	return "Chatterbox"
+}
+
+// setMynahEngine picks Mynah's voice engine. While Mynah runs it switches straight
+// away; otherwise it's saved in Mynah's settings, so Mynah starts with it.
+func (a *App) setMynahEngine(name string) error {
+	ok := false
+	for _, e := range mynahEngines {
+		ok = ok || e == name
+	}
+	if !ok {
+		return errors.New("unknown voice engine")
+	}
+	v := a.voiceInfo()
+	if v.Dir == "" {
+		return errors.New("couldn't find Mynah on this computer. Choose its folder in Settings → Voice")
+	}
+	if !v.HasEngines {
+		return errors.New("this Mynah is too old to have Chatterbox Turbo. Press Update Mynah first")
+	}
+	if name == "Qwen3-TTS" && !v.QwenReady {
+		return errors.New("Qwen3-TTS isn't installed in Mynah yet: double-click install-qwen.bat in Mynah's folder first")
+	}
+	if st := mynahStatus(); st != nil {
+		if !st.can("engine") {
+			return errors.New("the Mynah that's open now is too old to switch from here. Pick the engine in Mynah's own window, or update and restart Mynah")
+		}
+		return mynahPost("/api/engine", map[string]string{"engine": name})
+	}
+	// Not running: write it into Mynah's settings (keeping everything else there).
+	path := filepath.Join(v.Dir, "settings.json")
+	data := map[string]any{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &data)
+	}
+	data["engine"] = name
+	b, _ := json.MarshalIndent(data, "", "  ")
+	return os.WriteFile(path, b, 0o644)
 }
 
 // startMynah starts Mynah's voice server with no window. It quits by itself
@@ -715,10 +782,17 @@ func (a *App) toMP3IfWanted(h *jobHandle, wavPath, dir, base string) string {
 
 // soundTagsLive reports whether Mynah is running with an engine that turns
 // tags like [laugh] into real sounds (Chatterbox Turbo), and which tags.
-func soundTagsLive() (bool, []string) {
+func (a *App) soundTagsLive() (bool, []string) {
 	st := mynahStatus()
-	if st == nil || !st.TagsWork || len(st.SoundTags) == 0 {
-		return false, nil
+	if st != nil {
+		if !st.TagsWork || len(st.SoundTags) == 0 {
+			return false, nil
+		}
+		return true, st.SoundTags
 	}
-	return true, st.SoundTags
+	// Not running yet: it will start with the engine picked last.
+	if d := a.mynahDir(); d != "" && !versionLess(readTrim(filepath.Join(d, "VERSION")), "1.5.0") && mynahSavedEngine(d) == "Chatterbox Turbo" {
+		return true, []string{"laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"}
+	}
+	return false, nil
 }

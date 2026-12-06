@@ -1106,6 +1106,8 @@ async function renderChat(el) {
     $("#chatAutoRead").onchange = (e) => { voice.auto = e.target.checked; if (!voice.auto) stopReading(); saveVoice(); };
     $("#chatMsgs").addEventListener("click", (e) => {
       if (e.target.closest("[data-showsum]")) { showSummary(); return; }
+      const br = e.target.closest("[data-branch]");
+      if (br) { branchChat(+br.dataset.branch); return; }
       const rg = e.target.closest("[data-regen]");
       if (rg) { regenerate(); return; }
       const ed = e.target.closest("[data-edit]");
@@ -1850,6 +1852,23 @@ async function talkToggle() {
   talkListen();
 }
 
+const ENGINE_ABOUT = {
+  "Chatterbox": "The original. Styles like Expressive and Very dramatic work best here. No laughs or sighs.",
+  "Chatterbox Turbo": "Faster, and your voices can really laugh, sigh and gasp. (Speaking styles have less effect.)",
+  "Qwen3-TTS": "Newest and most natural. Needs a one-time extra install in Mynah (install-qwen.bat, about 3 GB).",
+};
+// Mynah's voice engine: shown whether or not Mynah is running right now.
+function engineSetting(i) {
+  if (!i.dir) return "";
+  if (!i.hasEngines) return `<div class="setting"><div class="setting-body"><div class="setting-title">Laughs and sighs (Chatterbox Turbo)</div>
+    <div class="setting-text">Your Mynah (${esc(i.version || "?")}) doesn't have the Turbo engine yet. Press <b>⬇ Update Mynah</b> above, then pick Turbo here.</div></div></div>`;
+  const cur = i.engine || "Chatterbox";
+  const oldWindow = i.running && !((i.mynah.features || []).includes("engine"));
+  return `<div class="setting"><div class="setting-body"><div class="setting-title">Mynah's voice engine${i.running && i.mynah.switching ? ' <span class="spin"></span>' : ""}</div>
+    <div class="setting-text">${esc(ENGINE_ABOUT[cur] || "")}${i.running ? "" : " Mynah starts with this the next time it's needed."}</div>
+    ${oldWindow ? `<div class="setting-text" style="color:var(--warn)">The Mynah that's open now is older than 1.5.1, so pick the engine in Mynah's own window (or close Mynah and pick it here).</div>` : ""}</div>
+    <div class="seg">${["Chatterbox", "Chatterbox Turbo", "Qwen3-TTS"].map((e) => `<button data-veng="${e}" class="${e === cur ? "on" : ""}" ${e === "Qwen3-TTS" && !i.qwenReady ? 'disabled title="Install it first: install-qwen.bat in Mynah\'s folder"' : ""}>${e === "Chatterbox Turbo" ? "Turbo 😄 laughs" : e}</button>`).join("")}</div></div>`;
+}
 function drawVoiceCard() {
   const box = $("#voiceCard");
   if (!box) return;
@@ -1879,10 +1898,7 @@ function drawVoiceCard() {
         ${i.running && i.mynah.loaded && feats.includes("unload") ? `<button class="btn sm" id="mynahUnload" title="Free Mynah's memory now. It loads again the next time it speaks or listens.">Free memory</button>` : ""}
         <button class="btn sm" id="mynahFind">Find it</button><button class="btn sm" id="mynahPick">Choose…</button>
       </div></div>
-    ${i.running && feats.includes("engine") && i.mynah.engines && i.mynah.engines.length ? `<div class="setting"><div class="setting-body"><div class="setting-title">Mynah's voice engine${i.mynah.switching ? ' <span class="spin"></span>' : ""}</div>
-      <div class="setting-text">${esc((i.mynah.engines.find((e) => e.name === i.mynah.engine) || {}).about || "")}${i.mynah.tagsWork ? " Characters can laugh, sigh and gasp out loud." : " Pick <b>Chatterbox Turbo</b> to hear real laughs, sighs and gasps."}</div></div>
-      <div class="seg">${i.mynah.engines.map((e) => `<button data-veng="${esc(e.name)}" class="${e.name === i.mynah.engine ? "on" : ""}" ${e.installed ? "" : 'disabled title="Install it first: install-qwen.bat in Mynah\'s folder"'}>${esc(e.name.replace("Chatterbox ", ""))}${e.soundTags ? " 😄" : ""}</button>`).join("")}</div></div>`
-      : i.running && !feats.includes("engine") ? `<div class="setting"><div class="setting-body"><div class="setting-title">Laughs and sighs</div><div class="setting-text">Update Mynah to 1.5.1 or newer, then pick its Chatterbox Turbo engine here to hear real laughs, sighs and gasps.</div></div></div>` : ""}
+    ${engineSetting(i)}
     <div class="setting"><div class="setting-body"><div class="setting-title">Where Mynah runs</div><div class="setting-text">${i.place === "cpu" ? "On the processor: slower to speak, but leaves all the graphics memory for your AI model." : i.place === "gpu" ? "Always on the graphics card: fastest, but uses about 3 to 5 GB next to your AI model." : "On the graphics card, but it steps aside (frees its memory) when a big AI model wouldn't fit next to it, then loads again when it next speaks."}</div></div>
       ${seg("vplace", i.place, [["auto", "Auto"], ["gpu", "Graphics card"], ["cpu", "Processor"]])}</div>
     <div class="setting"><div class="setting-body"><div class="setting-title">Speaking style</div><div class="setting-text">For 🐦 Mynah voices.</div></div>
@@ -1898,7 +1914,9 @@ function drawVoiceCard() {
   box.querySelectorAll("[data-vstyle]").forEach((b) => (b.onclick = () => { voice.style = b.dataset.vstyle; saveVoice(); drawVoiceCard(); }));
   box.querySelectorAll("[data-vspeed]").forEach((b) => (b.onclick = () => { voice.speed = +b.dataset.vspeed; saveVoice(); drawVoiceCard(); }));
   box.querySelectorAll("[data-veng]").forEach((b) => (b.onclick = async () => {
-    await act("mynah-engine", { engine: b.dataset.veng }, "Switching Mynah to " + b.dataset.veng + "…");
+    const r = await act("mynah-engine", { engine: b.dataset.veng }, voice.info && voice.info.running ? "Switching Mynah to " + b.dataset.veng + "…" : "Mynah will use " + b.dataset.veng);
+    if (r) voice.info = r;
+    drawVoiceCard();
     refreshVoiceInfo().then(drawVoiceCard);
     setTimeout(() => refreshVoiceInfo().then(drawVoiceCard), 4000);
   }));
@@ -2169,6 +2187,41 @@ async function nextTurn() {
 // (In a group chat one reply holds everyone's lines, as "[Name] …".)
 async function runTurns() { return streamReply(undefined, { last: true }); }
 
+// ----- branching: a new chat from a message, with the same characters, voices and model -----
+async function branchChat(idx) {
+  const c = chat.cur;
+  if (!c || chat.streaming) return;
+  const upto = idx === undefined ? -1 : idx;
+  const msgs = upto < 0 ? [] : JSON.parse(JSON.stringify(c.messages.slice(0, upto + 1)));
+  const n = {
+    id: "", title: upto < 0 ? "" : (c.title || "Chat").replace(/ \(branch( \d+)?\)$/, "") + " (branch)",
+    model: chat.model, character: c.character || "", voice: c.voice || "",
+    cast: [...(c.cast || [])], castVoices: { ...(c.castVoices || {}) }, messages: msgs,
+  };
+  // Keep the summary if it only covers messages that came along.
+  if (c.summary && (c.summaryUpTo || 0) <= msgs.length) { n.summary = c.summary; n.summaryUpTo = c.summaryUpTo; }
+  if (upto < 0) {
+    // Fresh start: everyone says hello again.
+    for (const id of castOf(n)) { const ch = charById(id); if (ch && ch.greeting) n.messages.push({ role: "assistant", content: ch.greeting, greeting: true, char: id }); }
+  }
+  stopReading();
+  if (!n.messages.some((m) => m.role === "user")) {
+    // Nothing to save yet: open it as a new, unsaved chat.
+    chat.cur = n; chat.char = n.character;
+    localStorage.removeItem("chatOpen");
+    drawCharPicker(); drawVoicePicker(); drawCast(); drawChatList(); drawChat(); scrollChatEnd();
+    toast(upto < 0 ? "New chat with the same characters" : "New chat from here");
+    $("#chatIn") && $("#chatIn").focus();
+    return;
+  }
+  const saved = await act("chat-save", { chat: n });
+  if (!saved) return;
+  await loadChats();
+  await openChat(saved.id);
+  toast("New chat from here. The original is unchanged.");
+  $("#chatIn") && $("#chatIn").focus();
+}
+
 // ----- search, rename, export -----
 let searchTimer = null;
 async function runChatSearch(q) {
@@ -2210,6 +2263,8 @@ function chatMenu(btn) {
   m.innerHTML = `<button data-cm="rename" ${has ? "" : "disabled"}>✎ Rename</button>
     <button data-cm="md" ${has ? "" : "disabled"}>⬇ Export as Markdown</button>
     <button data-cm="pdf" ${has ? "" : "disabled"}>🖨 Print or save as PDF</button>
+    <button data-cm="same" ${chat.cur ? "" : "disabled"}>＋ New chat with the same characters</button>
+    <button data-cm="branchend" ${has ? "" : "disabled"}>⑂ New chat from here (copy of this chat)</button>
     <button data-cm="chars">🎭 Edit characters…</button>
     <button data-cm="opts">⚙ Chat options…</button>`;
   m.hidden = false;
@@ -2219,6 +2274,8 @@ function chatMenu(btn) {
     if (k === "rename") renameChat(chat.cur.id, chat.cur.title);
     else if (k === "md" || k === "pdf") exportChat(k);
     else if (k === "opts") openChatOptions();
+    else if (k === "same") branchChat();
+    else if (k === "branchend") branchChat(chat.cur.messages.length - 1);
     else if (k === "chars") openCharEditor((chat.cur && chat.cur.character) || chat.char || (chat.chars[0] && chat.chars[0].id));
   }));
   setTimeout(() => document.addEventListener("click", function off(e) { if (!m.contains(e.target) && e.target !== btn) { m.hidden = true; document.removeEventListener("click", off); } }), 0);
@@ -2267,7 +2324,7 @@ function msgHTML(m, live, key, idx, isLast) {
     const pics = (m.images || []).map((d) => `<img class="msg-img" src="${esc(d)}" alt="picture">`).join("");
     let shown = m.shown;
     if (shown === undefined) shown = m.files && m.files.length ? m.content.replace(/^(File: [^\n]*\n```[\s\S]*?```\n\n)+/, "") : m.content;
-    const tools = chat.streaming ? "" : `<div class="msg-tools user-tools"><button class="msg-tool" data-edit="${idx}" title="Change this message and get a new answer">✎ Edit</button></div>`;
+    const tools = chat.streaming ? "" : `<div class="msg-tools user-tools"><button class="msg-tool" data-edit="${idx}" title="Change this message and get a new answer">✎ Edit</button><button class="msg-tool" data-branch="${idx}" title="New chat from here: a copy of the chat up to this message, with the same characters and voices">⑂ Branch</button></div>`;
     return `<div class="msg user" data-msgidx="${idx}"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${pics ? `<div class="msg-imgs">${pics}</div>` : ""}${m.spoken ? '<span class="spoken" title="You said this">🎙</span> ' : ""}${esc(shown)}</div>${tools}</div>`;
   }
   const think = thinkHTML(m, live, key || "");
@@ -2275,7 +2332,8 @@ function msgHTML(m, live, key, idx, isLast) {
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
   const reading = !!activeReader(key);
-  const regen = isLast && !m.greeting && !chat.streaming ? `<button class="msg-tool" data-regen title="Get a different answer">↻ Regenerate</button>` : "";
+  const regen = (isLast && !m.greeting && !chat.streaming ? `<button class="msg-tool" data-regen title="Get a different answer">↻ Regenerate</button>` : "") +
+    (!live && !chat.streaming && chat.cur && chat.cur.messages.some((x) => x.role === "user") ? `<button class="msg-tool" data-branch="${idx}" title="New chat from here: a copy of the chat up to this message, with the same characters and voices">⑂ Branch</button>` : "");
   const tools = !live && (m.content || "").trim() ? `<div class="msg-tools">${m.error ? "" : `<button class="msg-tool ${reading ? "on" : ""}" data-read="${esc(key)}" title="Read aloud. While it reads, click any sentence to jump there (or Alt+click any time).">${reading ? "⏹ Stop" : "🔊 Read aloud"}</button><button class="msg-tool" data-saveaudio="${esc(key)}" title="Save this reply as audio in Documents\\AI Chat Audio">💾 Save audio</button>`}${regen}</div>`
     : !live && m.error && isLast ? `<div class="msg-tools">${regen}</div>` : "";
   const who = chat.cur && isGroup() && !m.scene && m.char !== undefined ? `<div class="who">${esc(emojiOf(m.char || ""))} ${esc(nameOf(m.char || ""))}</div>` : "";
@@ -2339,7 +2397,11 @@ const ACTION_SOUNDS = [
   ["clears? (?:his |her |their |my )?throat|clearing (?:his |her |their |my )?throat", "clear throat"],
 ].map(([p, t]) => [new RegExp("[*(]\\s*(?:" + p + ")\\s*[.!]?\\s*[*)]", "gi"), t]);
 // Is Mynah on an engine that makes real sounds, and are sounds wanted?
-function soundsLive() { const i = voice.info; return !!(i && i.running && i.mynah && i.mynah.tagsWork) && !chatOpts().noSounds; }
+function soundsLive() {
+  const i = voice.info;
+  if (!i || chatOpts().noSounds) return false;
+  return i.running && i.mynah ? !!i.mynah.tagsWork : !!(i.hasEngines && i.engine === "Chatterbox Turbo");
+}
 function actionsToTags(t) { for (const [re, tag] of ACTION_SOUNDS) t = t.replace(re, "[" + tag + "]"); return t; }
 function stripSoundTags(t) { return String(t || "").replace(SOUND_RE, " ").replace(/[ \t]{2,}/g, " ").replace(/\s+([.,!?;:])/g, "$1"); }
 // Show tags as little chips (outside code blocks).
