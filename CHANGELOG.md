@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.3
+
+- **Chat stays at the bottom**: while a reply is written, and after it's done, the chat shows the end of the newest message. Scroll up to read something and it stays where you put it; scroll back down and it follows again.
+- **⚙ Chat options** (top of the Chat page): reply length (Short / Medium / Long), actions and narration (Allow / Don't read aloud / Spoken words only, which also hides any *smiles* that slip through), creativity, plain text, no emoji, always reply in a language, and your own rules for every reply. Characters' instructions still apply; the Code page isn't affected.
+
 ## 1.7.2
 
 - **Moods in scenes**: characters can say how a line is said, like `[Jack, angry]` or `[Mara, whispering]`. The mood shows next to the name and changes the voice: Mynah switches between Calm, Expressive and Very dramatic for that line; Windows voices change pitch and pace. Saved audio keeps the moods too.

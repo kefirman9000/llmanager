@@ -639,6 +639,19 @@ func (a *App) action(req map[string]any) (any, error) {
 			return nil, err
 		}
 		return map[string]any{"summary": sum, "upTo": upTo}, nil
+	case "chat-options":
+		var o ChatOptions
+		b, _ := json.Marshal(req["options"])
+		if err := json.Unmarshal(b, &o); err != nil {
+			return nil, errors.New("bad options")
+		}
+		if len(o.Custom) > 8000 {
+			return nil, errors.New("your rules are too long (keep them under about 1,200 words)")
+		}
+		if len(o.Language) > 40 {
+			o.Language = o.Language[:40]
+		}
+		return o, a.cfg.update(func(c *Config) { c.ChatOpts = o })
 	case "chat-search":
 		return a.searchChats(str(req, "q")), nil
 	case "chat-rename":

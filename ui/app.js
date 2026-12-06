@@ -50,7 +50,7 @@ function toast(msg, isErr) {
 }
 
 function modal(html, onMount) {
-  $("#modalBox").classList.remove("wide");
+  $("#modalBox").classList.remove("wide", "wide-ish");
   $("#modalBox").innerHTML = html;
   $("#modal").hidden = false;
   const close = () => ($("#modal").hidden = true);
@@ -1005,7 +1005,7 @@ async function renderChat(el) {
       <div class="chat-list"><div class="chat-list-head"><button class="btn primary" id="newChat" style="width:100%">＋ New chat</button>
         <input type="search" id="chatSearch" placeholder="🔍 Search chats" style="width:100%;margin-top:8px"></div><div class="chat-items" id="chatItems"></div></div>
       <div class="chat-main">
-        <div class="chat-top"><b id="chatTitle" title="Double-click to rename">New chat</b><button class="btn ghost sm" id="chatMenuBtn" title="Rename, export, characters">⋯</button><div class="menu" id="chatMenu" hidden></div><span class="spacer"></span>
+        <div class="chat-top"><b id="chatTitle" title="Double-click to rename">New chat</b><button class="btn ghost sm" id="chatMenuBtn" title="Rename, export, characters, chat options">⋯</button><button class="btn ghost sm" id="chatOptsBtn" title="Chat options: reply length, actions, creativity, language, your own rules">⚙</button><div class="menu" id="chatMenu" hidden></div><span class="spacer"></span>
           <select id="chatChar" title="Character: who answers, and the instructions it follows"></select>
           <button class="btn ghost sm" id="chatAddChar" title="Add another character to this chat (a group chat, each with their own voice)">👥＋</button><div class="menu" id="castMenu" hidden></div>
           <label class="row small muted" title="Think: let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠</label>
@@ -1038,6 +1038,7 @@ async function renderChat(el) {
     $("#chatMenuBtn").onclick = (e) => chatMenu(e.currentTarget);
     $("#chatChar").onchange = (e) => pickCharacter(e.target.value);
     $("#chatAddChar").onclick = (e) => castMenu(e.currentTarget);
+    $("#chatOptsBtn").onclick = () => openChatOptions();
     $("#memMeter").onclick = () => {
       const c = chat.cur; if (!c) return;
       const pct = Math.round((memUse() / ctxSize()) * 100);
@@ -1135,6 +1136,7 @@ async function renderChat(el) {
       const sg = e.target.closest("[data-suggest]");
       if (sg) { $("#chatIn").value = sg.dataset.suggest; sendChat(); }
     });
+    watchChatScroll();
     await Promise.all([loadChats(), loadChars()]);
     // Reopen the chat you had open last time (or the newest one), scrolled to the end.
     if (!chat.cur && chat.list.length) {
@@ -1168,9 +1170,9 @@ async function openChat(id) {
 
 // Scroll to the bottom once the page has laid out (and again after late layout like code highlighting).
 function scrollChatEnd() {
-  const go = () => { const sc = $("#chatScroll"); if (sc) sc.scrollTop = sc.scrollHeight; };
-  go();
-  requestAnimationFrame(() => { go(); setTimeout(go, 120); });
+  chat.stick = true;
+  chatToBottom();
+  requestAnimationFrame(() => { chatToBottom(); setTimeout(() => chat.stick && chatToBottom(), 150); });
 }
 
 function drawChatList() {
@@ -1301,6 +1303,7 @@ function warmVoice(sel) {
 // Plain words to say: no code, no markdown symbols.
 function speakable(mdText) {
   let t = mdText || "";
+  if (muteActions()) t = stripActions(t);
   const fences = (t.match(/```/g) || []).length;
   if (fences % 2) t = t.slice(0, t.lastIndexOf("```"));         // a code block still streaming in
   t = t.replace(/```[\s\S]*?```/g, " (code shown on screen.) ")
@@ -1550,7 +1553,7 @@ function sceneHTML(m) {
   return segs.map((g) => {
     const id = idForName(g.name);
     const mood = g.mood ? `<span class="mood" title="Said ${esc(g.mood)}${moodStyle(g.mood) ? " (" + moodStyle(g.mood).toLowerCase() + " voice)" : ""}">${MOOD_EMOJI[g.mood] ? MOOD_EMOJI[g.mood] + " " : ""}${esc(g.mood)}</span>` : "";
-    return `<div class="scene-line" data-speaker="${esc(g.name)}" data-mood="${esc(g.mood || "")}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)} ${mood}</div><div class="line-text">${md(g.text)}</div></div>`;
+    return `<div class="scene-line" data-speaker="${esc(g.name)}" data-mood="${esc(g.mood || "")}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)} ${mood}</div><div class="line-text">${md(hideActions() ? stripActions(g.text) : g.text)}</div></div>`;
   }).join("");
 }
 
@@ -1618,6 +1621,15 @@ function pieceVoice(el, fallback) {
   const line = el && el.closest && el.closest(".scene-line");
   return (line && voiceForName(line.dataset.speaker)) || fallback;
 }
+// Pieces to read straight from a message's text (actions removed when asked).
+function mdPieces(m, sel) {
+  if (m.scene) {
+    const out = [];
+    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) out.push({ text: t, sel: voiceForName(g.name) || sel, style: moodStyle(g.mood) });
+    return out;
+  }
+  return speechPieces(speakable(m.content), true).map((t) => ({ text: t, sel }));
+}
 function voiceForKey(key) {
   const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
   if (m && m.scene) return voiceForChar(castOf()[0]) || currentVoice();
@@ -1628,7 +1640,14 @@ async function readMessage(key, text, startAt) {
   const sel = voiceForKey(key);
   if (!(await voiceReady(sel))) return;
   const b = bubbleFor(key);
-  const pieces = b ? domPieces(b).map((p) => { const line = p.el.closest && p.el.closest(".scene-line"); return { text: p.text, sel: pieceVoice(p.el, sel), style: line ? moodStyle(line.dataset.mood) : "" }; }) : speechPieces(speakable(text), true);
+  let pieces = b ? domPieces(b).map((p) => { const line = p.el.closest && p.el.closest(".scene-line"); return { text: p.text, sel: pieceVoice(p.el, sel), style: line ? moodStyle(line.dataset.mood) : "" }; }) : speechPieces(speakable(text), true);
+  if (muteActions()) {
+    // Read from the message itself (with the actions taken out), not from the screen.
+    const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
+    const target = startAt && pieces[startAt] ? normText(pieces[startAt].text).slice(0, 20) : "";
+    pieces = m ? mdPieces(m, sel) : pieces;
+    startAt = target ? Math.max(0, pieces.findIndex((p) => normText(p.text).includes(target))) : 0;
+  }
   voice.hl = null;
   const others = [...new Set(pieces.map((p) => p.sel).filter((v) => v && v !== sel))];
   if (others.length) await Promise.all(others.map(voiceReadyOnce));
@@ -2178,13 +2197,15 @@ function chatMenu(btn) {
   m.innerHTML = `<button data-cm="rename" ${has ? "" : "disabled"}>✎ Rename</button>
     <button data-cm="md" ${has ? "" : "disabled"}>⬇ Export as Markdown</button>
     <button data-cm="pdf" ${has ? "" : "disabled"}>🖨 Print or save as PDF</button>
-    <button data-cm="chars">🎭 Edit characters…</button>`;
+    <button data-cm="chars">🎭 Edit characters…</button>
+    <button data-cm="opts">⚙ Chat options…</button>`;
   m.hidden = false;
   m.querySelectorAll("[data-cm]").forEach((b) => (b.onclick = () => {
     m.hidden = true;
     const k = b.dataset.cm;
     if (k === "rename") renameChat(chat.cur.id, chat.cur.title);
     else if (k === "md" || k === "pdf") exportChat(k);
+    else if (k === "opts") openChatOptions();
     else if (k === "chars") openCharEditor((chat.cur && chat.cur.character) || chat.char || (chat.chars[0] && chat.chars[0].id));
   }));
   setTimeout(() => document.addEventListener("click", function off(e) { if (!m.contains(e.target) && e.target !== btn) { m.hidden = true; document.removeEventListener("click", off); } }), 0);
@@ -2237,7 +2258,7 @@ function msgHTML(m, live, key, idx, isLast) {
     return `<div class="msg user" data-msgidx="${idx}"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${pics ? `<div class="msg-imgs">${pics}</div>` : ""}${m.spoken ? '<span class="spoken" title="You said this">🎙</span> ' : ""}${esc(shown)}</div>${tools}</div>`;
   }
   const think = thinkHTML(m, live, key || "");
-  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : m.scene ? sceneHTML(m) : md(m.content || "");
+  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : m.scene ? sceneHTML(m) : md(hideActions() ? stripActions(m.content || "") : m.content || "");
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
   const reading = !!activeReader(key);
@@ -2268,11 +2289,79 @@ function drawChat() {
   drawMemory();
   afterThinkRender(box);
   applyHighlight();
+  if (chat.stick) chatToBottom();
 }
 
-function scrollChat(force) {
-  const sc = $("#chatScroll");
-  if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
+// The chat stays pinned to the bottom (so you always see the end of the newest
+// message) until you scroll up yourself; scrolling back down pins it again.
+chat.stick = true;
+function chatToBottom() { const sc = $("#chatScroll"); if (sc) sc.scrollTop = sc.scrollHeight; }
+function scrollChat(force) { if (force) chat.stick = true; if (chat.stick) chatToBottom(); }
+function watchChatScroll() {
+  const sc = $("#chatScroll"), inner = $("#chatMsgs");
+  if (!sc || sc.dataset.watch) return;
+  sc.dataset.watch = "1";
+  const away = () => sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+  // Only things *you* do can unpin it (the app's own scrolling never does).
+  // Scrolling up unpins straight away (if there's anywhere to scroll to); coming back near the end pins again.
+  const userScrolledUp = () => { if (sc.scrollHeight > sc.clientHeight + 4) chat.stick = false; };
+  sc.addEventListener("wheel", (e) => { if (e.deltaY < 0) userScrolledUp(); }, { passive: true });
+  sc.addEventListener("touchmove", userScrolledUp, { passive: true });
+  sc.addEventListener("mousedown", (e) => { if (e.target === sc) { const up = () => { userScrolledUp(); window.removeEventListener("mouseup", up); }; window.addEventListener("mouseup", up); } });
+  sc.addEventListener("keydown", (e) => { if (["ArrowUp", "PageUp", "Home"].includes(e.key)) userScrolledUp(); });
+  sc.addEventListener("scroll", () => { if (away() < 60) chat.stick = true; }, { passive: true });
+  // Whenever the messages change size (new text, code colouring, pictures loading), follow the end.
+  if (window.ResizeObserver) new ResizeObserver(() => { if (chat.stick) chatToBottom(); }).observe(inner);
+}
+
+// ----- chat options: how replies are written and read -----
+function chatOpts() { return (S && S.config && S.config.chatOptions) || {}; }
+// *nods*, *smiles warmly*, (laughs) … : actions and stage directions, not spoken words.
+const ACTION_RE = /(^|[\s(])\*(?!\*)(?!\s)([^*\n]{1,160}?)(?<!\s)\*(?!\*)/g;
+const PAREN_ACTION_RE = /\((?:laughs?|laughing|sighs?|sighing|smiles?|smiling|grins?|chuckles?|chuckling|pauses?|nods?|whispers?|shrugs?|giggles?|winks?|clears? (?:his|her|their|my) throat|gasps?|coughs?|beat)[^)\n]{0,40}\)/gi;
+function stripActions(t) {
+  return String(t || "").replace(ACTION_RE, "$1").replace(PAREN_ACTION_RE, "").replace(/[ \t]{2,}/g, " ").replace(/^[ \t]+/gm, "");
+}
+const hideActions = () => chatOpts().actions === "remove";
+const muteActions = () => chatOpts().actions === "noread" || chatOpts().actions === "remove";
+function openChatOptions() {
+  const o = { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "", ...chatOpts() };
+  const seg = (k, opts) => `<div class="seg">${opts.map(([v, l]) => `<button data-o="${k}" data-v="${v}" class="${String(o[k] || "") === v ? "on" : ""}">${l}</button>`).join("")}</div>`;
+  modal(`<h2>Chat options</h2>
+    <p>How the AI writes its replies in every chat (and how they're read aloud).</p>
+    <div class="opt-grid">
+      <div><b>Reply length</b><div class="small muted">Short works well for voice chat.</div></div>
+      ${seg("length", [["", "Any"], ["short", "Short"], ["medium", "Medium"], ["long", "Long"]])}
+      <div><b>Actions and narration</b><div class="small muted">Things like *smiles* or (laughs).</div></div>
+      ${seg("actions", [["", "Allow"], ["noread", "Don't read aloud"], ["remove", "Spoken words only"]])}
+      <div><b>Creativity</b><div class="small muted">Focused sticks to the point; Creative surprises more.</div></div>
+      ${seg("creativity", [["focused", "Focused"], ["", "Normal"], ["creative", "Creative"]])}
+      <div><b>Plain text</b><div class="small muted">No headings, lists or bold. Nicer to listen to.</div></div>
+      <input type="checkbox" class="switch" id="oPlain" ${o.plain ? "checked" : ""}>
+      <div><b>No emoji</b></div>
+      <input type="checkbox" class="switch" id="oEmoji" ${o.noEmoji ? "checked" : ""}>
+      <div><b>Always reply in</b><div class="small muted">Leave empty to match your language.</div></div>
+      <input id="oLang" placeholder="e.g. English, Spanish" value="${esc(o.language || "")}">
+    </div>
+    <label class="small muted" style="display:block;margin-top:14px">Your own rules for every reply (optional)</label>
+    <textarea id="oCustom" rows="4" style="width:100%;font:inherit;border-radius:8px;border:1px solid var(--line);padding:8px;background:var(--panel);color:var(--text)" placeholder="e.g. Call me Sam. Use British spelling. Never end with a question.">${esc(o.custom || "")}</textarea>
+    <p class="small" style="margin-top:8px">Characters' own instructions still apply. Coding (the Code page) isn't affected.</p>
+    <div class="actions"><button class="link small" id="oReset">Reset all</button><span class="spacer"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="oSave">Save</button></div>`, (close) => {
+    $("#modalBox").classList.add("wide-ish");
+    $("#modalBox").querySelectorAll("[data-o]").forEach((b) => (b.onclick = () => {
+      o[b.dataset.o] = b.dataset.v;
+      b.parentElement.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    }));
+    $("#oReset").onclick = () => { Object.assign(o, { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "" }); close(); saveOpts(o); };
+    const saveOpts = async (v) => {
+      const r = await act("chat-options", { options: v });
+      if (r) { S.config.chatOptions = r; toast("Chat options saved"); drawChat(); }
+    };
+    $("#oSave").onclick = async () => {
+      Object.assign(o, { plain: $("#oPlain").checked, noEmoji: $("#oEmoji").checked, language: $("#oLang").value.trim(), custom: $("#oCustom").value });
+      close(); saveOpts(o);
+    };
+  });
 }
 
 // ----- how full the model's memory is, and summaries of older messages -----

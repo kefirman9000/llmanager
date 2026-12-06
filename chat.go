@@ -148,6 +148,8 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	if group {
 		system = a.scenePrompt(req.Cast)
 	}
+	opts := a.cfg.get().ChatOpts
+	system += opts.rules(group)
 	if sum := strings.TrimSpace(req.Summary); sum != "" {
 		system += "\n\nSummary of the earlier part of this conversation (the older messages themselves are no longer shown to you):\n" + sum
 	}
@@ -182,8 +184,15 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	if req.Think != nil && (!*req.Think || a.modelCan(req.Model, "thinking")) {
 		body["think"] = *req.Think
 	}
+	o := map[string]any{}
 	if n := a.cfg.get().ContextLength; n > 0 {
-		body["options"] = map[string]any{"num_ctx": n}
+		o["num_ctx"] = n
+	}
+	if t, ok := opts.temperature(); ok {
+		o["temperature"] = t
+	}
+	if len(o) > 0 {
+		body["options"] = o
 	}
 	b, _ := json.Marshal(body)
 	up, _ := http.NewRequestWithContext(r.Context(), "POST", a.ollama.base+"/api/chat", bytes.NewReader(b))

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,27 +29,28 @@ type Project struct {
 
 // Config is everything the app remembers between runs.
 type Config struct {
-	DefaultModel       string    `json:"defaultModel"`
-	ContextLength      int       `json:"contextLength"` // 0 = leave Ollama's default
-	KeepInTray         bool      `json:"keepInTray"`
-	StartWithWindows   bool      `json:"startWithWindows"`
-	StartOllamaOnOpen  bool      `json:"startOllamaOnOpen"`
-	UseWindowsTerminal bool      `json:"useWindowsTerminal"`
-	Agent              string    `json:"agent"`      // "opencode" for now
-	LaunchMode         string    `json:"launchMode"` // window | terminal
-	ProjectsRoot       string    `json:"projectsRoot"`
-	Projects           []Project `json:"projects"`
-	FirstRunDone       bool      `json:"firstRunDone"`
-	ShortcutOffered    bool      `json:"shortcutOffered"`
-	ExplorerMenu       bool      `json:"explorerMenu"`
-	Offline            bool      `json:"offline"`
-	UndoDays           int       `json:"undoDays"` // keep undo backups this many days (0 = 30, -1 = forever)
-	BuiltinChosen      bool      `json:"builtinChosen,omitempty"`
-	FastMemory         bool      `json:"fastMemory,omitempty"`    // flash attention + 8-bit memory cache in Ollama
-	NoUpdateCheck      bool      `json:"noUpdateCheck,omitempty"` // don't look for new versions of the app
-	MynahDir           string    `json:"mynahDir,omitempty"`      // Mynah voice cloner folder (for reading chats aloud)
-	MynahPlace         string    `json:"mynahPlace,omitempty"`    // auto (step aside for big models) | gpu | cpu
-	VoiceSaveWAV       bool      `json:"voiceSaveWav,omitempty"`  // save reply audio as WAV instead of MP3
+	DefaultModel       string      `json:"defaultModel"`
+	ContextLength      int         `json:"contextLength"` // 0 = leave Ollama's default
+	KeepInTray         bool        `json:"keepInTray"`
+	StartWithWindows   bool        `json:"startWithWindows"`
+	StartOllamaOnOpen  bool        `json:"startOllamaOnOpen"`
+	UseWindowsTerminal bool        `json:"useWindowsTerminal"`
+	Agent              string      `json:"agent"`      // "opencode" for now
+	LaunchMode         string      `json:"launchMode"` // window | terminal
+	ProjectsRoot       string      `json:"projectsRoot"`
+	Projects           []Project   `json:"projects"`
+	FirstRunDone       bool        `json:"firstRunDone"`
+	ShortcutOffered    bool        `json:"shortcutOffered"`
+	ExplorerMenu       bool        `json:"explorerMenu"`
+	Offline            bool        `json:"offline"`
+	UndoDays           int         `json:"undoDays"` // keep undo backups this many days (0 = 30, -1 = forever)
+	BuiltinChosen      bool        `json:"builtinChosen,omitempty"`
+	FastMemory         bool        `json:"fastMemory,omitempty"`    // flash attention + 8-bit memory cache in Ollama
+	NoUpdateCheck      bool        `json:"noUpdateCheck,omitempty"` // don't look for new versions of the app
+	MynahDir           string      `json:"mynahDir,omitempty"`      // Mynah voice cloner folder (for reading chats aloud)
+	MynahPlace         string      `json:"mynahPlace,omitempty"`    // auto (step aside for big models) | gpu | cpu
+	ChatOpts           ChatOptions `json:"chatOptions"`             // how chat replies should be written
+	VoiceSaveWAV       bool        `json:"voiceSaveWav,omitempty"`  // save reply audio as WAV instead of MP3
 }
 
 type configStore struct {
@@ -117,4 +119,62 @@ func (s *configStore) update(fn func(c *Config)) error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// ChatOptions shape every chat reply (not the coding assistant).
+type ChatOptions struct {
+	Length     string `json:"length"`     // "" (any) | short | medium | long
+	Actions    string `json:"actions"`    // "" (allow) | noread (don't read them aloud) | remove (don't write them)
+	Plain      bool   `json:"plain"`      // no headings, lists, tables or bold
+	NoEmoji    bool   `json:"noEmoji"`    // no emoji
+	Creativity string `json:"creativity"` // "" (model default) | focused | creative
+	Language   string `json:"language"`   // always reply in this language ("" = whatever the user writes in)
+	Custom     string `json:"custom"`     // the user's own rules for every chat
+}
+
+// rules turns the options into instructions for the model.
+func (o ChatOptions) rules(scene bool) string {
+	var r []string
+	switch o.Length {
+	case "short":
+		if scene {
+			r = append(r, "Keep it short: 1 to 3 lines in total, each one or two sentences.")
+		} else {
+			r = append(r, "Keep replies short: 1 to 3 sentences, unless the user asks for more detail.")
+		}
+	case "medium":
+		r = append(r, "Keep replies to a short paragraph or two, unless more is really needed.")
+	case "long":
+		r = append(r, "Give full, detailed replies.")
+	}
+	if o.Actions == "remove" {
+		r = append(r, "Write only words that are spoken out loud: no actions, gestures, stage directions or narration (nothing in *asterisks* or (brackets)).")
+	}
+	if o.Plain {
+		r = append(r, "Write plain conversational text: no headings, bullet lists, tables or bold. Code blocks are fine when code is needed.")
+	}
+	if o.NoEmoji {
+		r = append(r, "Don't use emoji.")
+	}
+	if l := strings.TrimSpace(o.Language); l != "" {
+		r = append(r, "Always reply in "+l+".")
+	}
+	out := ""
+	if len(r) > 0 {
+		out = "\n\nHow to write replies (the user's settings):\n- " + strings.Join(r, "\n- ")
+	}
+	if c := strings.TrimSpace(o.Custom); c != "" {
+		out += "\n\nAlso follow these rules from the user in every reply:\n" + c
+	}
+	return out
+}
+
+func (o ChatOptions) temperature() (float64, bool) {
+	switch o.Creativity {
+	case "focused":
+		return 0.4, true
+	case "creative":
+		return 1.05, true
+	}
+	return 0, false
 }
