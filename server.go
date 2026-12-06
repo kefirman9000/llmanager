@@ -59,6 +59,7 @@ func (a *App) routes(ui fs.FS) http.Handler {
 	})
 	api("/api/chat/stream", a.handleChatStream)
 	api("/api/voice/speak", a.handleVoiceSpeak)
+	api("/api/voice/listen", a.handleVoiceListen)
 	api("/api/upload", a.handleUpload)
 	api("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
@@ -66,7 +67,7 @@ func (a *App) routes(ui fs.FS) http.Handler {
 			return
 		}
 		var req map[string]any
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil {
 			http.Error(w, "bad request", 400)
 			return
 		}

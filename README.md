@@ -10,7 +10,8 @@ double-click it and press **Set everything up for me**. After that the app keeps
 
 - **One-click setup**: installs Ollama, picks a model that fits your PC, downloads it, and sets a large enough working memory.
 - **Chat**: a chat window like Claude or ChatGPT on your local model, with **live thinking** for reasoning models (marked 🧠): "Thinking… 7s", then "Thought for 12s" you can open.
-  - **Read aloud** and **Save audio** for any reply, with Windows voices or your own cloned voices from [Mynah](https://github.com/kefirman9000/mynah) 1.3+ (it's found automatically and started in the background when needed; Settings → Voice has an Update Mynah button).
+  - **Characters** (and **group chats** with several characters, each with their own voice) with their own instructions, opening message, model and voice; **regenerate** and **edit**; **search**, rename and export chats (Markdown or PDF); **pictures** for models that can see.
+  - **Read aloud** (with the sentence highlighted; click to jump), **Save audio** (MP3), **🎤 hold to talk** and hands-free **🗣 voice chat**, with Windows voices or your own cloned voices from [Mynah](https://github.com/kefirman9000/mynah) 1.4+ (found automatically, started in the background when needed, steps aside when a big model needs the graphics memory; Settings → Voice has an Update Mynah button).
 - **Code (built-in assistant)**: works on a project folder. It reads, searches, edits, creates, moves and deletes files, and runs commands. Changes and commands wait for your OK (or let it work freely).
   - **Code map** of your functions and classes, so it finds the right place quickly.
   - **Auto-check**: after it changes files, quick offline checks (Python, JavaScript, TypeScript, Go, shell, JSON, scripts inside web pages) plus opening changed pages in a hidden browser. Errors go straight back to the assistant to fix.

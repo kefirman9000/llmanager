@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.0
+
+**Talking and listening** (needs [Mynah](https://github.com/kefirman9000/mynah) 1.4 for the 🎤 parts)
+- **🎤 Talk**: hold the microphone button to talk and let go to send, or click once and it stops when you do. Your words are turned into text on this PC by Mynah.
+- **🗣 Voice chat**: hands-free back-and-forth. Talk, hear the answer in your chosen voice, then it listens again.
+- **Faster first words**: your Mynah voice is prepared as soon as you pick it, and the first sentence is spoken on its own so reading starts sooner.
+- **Follow along**: the sentence being read is highlighted. While it reads, click any sentence to jump there (or Alt+click any time).
+- **MP3**: Save audio now makes MP3 files (about 10 times smaller), or WAV if you prefer (Settings → Voice).
+- **A voice per chat**: each chat remembers its own voice.
+- **Graphics memory**: choose where Mynah runs (Settings → Voice): Auto steps aside when a big AI model needs the room, Graphics card, or Processor. There's also a Free memory button.
+
+**Chat**
+- **Group chats**: press 👥＋ to add more characters to a chat. After you speak, each one answers in turn, in **its own voice** (set in the bar under the top, and picked automatically so they sound different). **⏭ Next** lets them keep talking to each other without you.
+- **Characters**: give the AI a name, instructions it follows for the whole chat (who it is, how it talks, rules it always or never follows), an opening message, and its own model and voice. Comes with four starters, a template and tips. Pick one at the top of the chat, or ⋯ → Edit characters.
+- **↻ Regenerate** the last answer, and **✎ Edit** any of your messages to get a new answer from there.
+- **Search** every chat (words in titles and messages), **rename** chats (✎ in the list, or double-click the title), and **export** a chat as Markdown or print / save it as PDF (⋯ menu).
+- **Pictures**: paste, drop or attach pictures for models that can see (👁 on the Models page).
+
 ## 1.6.3
 
 - **Chat opens where you left off**: the Chat page reopens the chat you had open last (or your newest chat), scrolled to the latest message. Picking a chat from the list, or coming back to the Chat page, also jumps to the end.

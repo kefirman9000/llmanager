@@ -24,16 +24,24 @@ type ChatMessage struct {
 	Role     string   `json:"role"`
 	Content  string   `json:"content"`
 	Thinking string   `json:"thinking,omitempty"`
-	ThinkMs  int64    `json:"thinkMs,omitempty"` // how long it thought, for "Thought for 12s"
-	Files    []string `json:"files,omitempty"`   // names of attached files, for display
+	ThinkMs  int64    `json:"thinkMs,omitempty"`  // how long it thought, for "Thought for 12s"
+	Files    []string `json:"files,omitempty"`    // names of attached files, for display
+	Images   []string `json:"images,omitempty"`   // pictures (base64 JPEG/PNG) for models that can see
+	Greeting bool     `json:"greeting,omitempty"` // a character's opening message
+	Spoken   bool     `json:"spoken,omitempty"`   // you said this with the microphone
+	Char     string   `json:"char,omitempty"`     // which character wrote this reply (group chats)
 }
 
 type Chat struct {
-	ID       string        `json:"id"`
-	Title    string        `json:"title"`
-	Model    string        `json:"model"`
-	Updated  time.Time     `json:"updated"`
-	Messages []ChatMessage `json:"messages,omitempty"`
+	ID         string            `json:"id"`
+	Title      string            `json:"title"`
+	Model      string            `json:"model"`
+	Updated    time.Time         `json:"updated"`
+	Voice      string            `json:"voice,omitempty"`      // voice for reading this chat aloud ("win:…" or "mynah:…")
+	Char       string            `json:"character,omitempty"`  // character id (see characters.go)
+	Cast       []string          `json:"cast,omitempty"`       // more characters in a group chat (ids; "" = the plain assistant)
+	CastVoices map[string]string `json:"castVoices,omitempty"` // each group member's voice in this chat
+	Messages   []ChatMessage     `json:"messages,omitempty"`
 }
 
 var chatIDRe = regexp.MustCompile(`^[a-f0-9]{8,32}$`)
@@ -118,17 +126,48 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		Model    string        `json:"model"`
 		Messages []ChatMessage `json:"messages"`
 		Think    *bool         `json:"think"`
+		Char     string        `json:"character"`
+		Speaker  *string       `json:"speaker"` // group chats: who answers now ("" = the plain assistant)
+		Cast     []string      `json:"cast"`    // everyone in the group, in order
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
 		http.Error(w, "bad request", 400)
 		return
 	}
-	msgs := []map[string]string{{"role": "system", "content": chatSystemPrompt}}
+	system := chatSystemPrompt
+	if ch := a.character(req.Char); ch != nil {
+		system = ch.systemPrompt()
+	}
+	group := req.Speaker != nil && len(req.Cast) > 1
+	speaker := ""
+	if group {
+		speaker = *req.Speaker
+		system = a.groupPrompt(speaker, req.Cast)
+	}
+	msgs := []map[string]any{{"role": "system", "content": system}}
+	if group {
+		msgs = append(msgs, a.groupHistory(speaker, req.Messages)...)
+	}
 	for _, m := range req.Messages {
-		if (m.Role == "user" || m.Role == "assistant") && strings.TrimSpace(m.Content) != "" {
-			msgs = append(msgs, map[string]string{"role": m.Role, "content": m.Content})
+		if group {
+			break
+		}
+		if (m.Role == "user" || m.Role == "assistant") && (strings.TrimSpace(m.Content) != "" || len(m.Images) > 0) {
+			mm := map[string]any{"role": m.Role, "content": m.Content}
+			if len(m.Images) > 0 && m.Role == "user" {
+				imgs := make([]string, 0, len(m.Images))
+				for _, im := range m.Images {
+					if i := strings.Index(im, "base64,"); i >= 0 {
+						im = im[i+7:] // accept data: URLs too
+					}
+					imgs = append(imgs, im)
+				}
+				mm["images"] = imgs
+			}
+			msgs = append(msgs, mm)
 		}
 	}
+	a.makeRoomForModel(req.Model)
 	body := map[string]any{"model": req.Model, "messages": msgs, "stream": true}
 	if req.Think != nil && (!*req.Think || a.modelCan(req.Model, "thinking")) {
 		body["think"] = *req.Think
@@ -423,4 +462,71 @@ func webSessionCount() int {
 	webMu.Lock()
 	defer webMu.Unlock()
 	return len(webSessions)
+}
+
+// ---------- group chats: several characters in one conversation ----------
+
+func (a *App) speakerName(id string) string {
+	if ch := a.character(id); ch != nil {
+		return ch.Name
+	}
+	return "Assistant"
+}
+
+// groupPrompt tells the character whose turn it is who else is in the conversation.
+func (a *App) groupPrompt(speaker string, cast []string) string {
+	me := a.speakerName(speaker)
+	base := chatSystemPrompt
+	if ch := a.character(speaker); ch != nil {
+		base = ch.systemPrompt()
+	}
+	var others []string
+	for _, id := range cast {
+		if id != speaker {
+			others = append(others, a.speakerName(id))
+		}
+	}
+	return base + "\n\nThis is a group conversation between the user and: " + me + " (you), " + strings.Join(others, ", ") + ". " +
+		"Other people's lines are shown as \"Name: what they said\". Reply only as " + me + ", with just your own words: " +
+		"don't start with your name, and never write lines for the user or the others. You can talk to or react to the others by name. Keep it conversational."
+}
+
+// groupHistory shows the conversation from the speaker's side: their own
+// replies are theirs; the user's and other characters' lines are labelled.
+func (a *App) groupHistory(speaker string, in []ChatMessage) []map[string]any {
+	var out []map[string]any
+	push := func(role, content string, images []string) {
+		if n := len(out); n > 0 && out[n-1]["role"] == role && role == "user" && len(images) == 0 {
+			out[n-1]["content"] = out[n-1]["content"].(string) + "\n\n" + content
+			return
+		}
+		m := map[string]any{"role": role, "content": content}
+		if len(images) > 0 {
+			imgs := make([]string, 0, len(images))
+			for _, im := range images {
+				if i := strings.Index(im, "base64,"); i >= 0 {
+					im = im[i+7:]
+				}
+				imgs = append(imgs, im)
+			}
+			m["images"] = imgs
+		}
+		out = append(out, m)
+	}
+	for _, m := range in {
+		if strings.TrimSpace(m.Content) == "" && len(m.Images) == 0 {
+			continue
+		}
+		switch m.Role {
+		case "user":
+			push("user", "User: "+m.Content, m.Images)
+		case "assistant":
+			if m.Char == speaker {
+				push("assistant", m.Content, nil)
+			} else {
+				push("user", a.speakerName(m.Char)+": "+m.Content, nil)
+			}
+		}
+	}
+	return out
 }

@@ -789,6 +789,9 @@ func (a *App) agentChat(ctx context.Context, s *agentSession) (agentMsg, error) 
 
 // postChat sends a chat request to Ollama and returns the streaming response.
 func (a *App) postChat(ctx context.Context, body map[string]any) (*http.Response, error) {
+	if m, ok := body["model"].(string); ok {
+		a.makeRoomForModel(m)
+	}
 	b, _ := json.Marshal(body)
 	req, _ := newJSONRequest(ctx, a.ollama.base+"/api/chat", b)
 	resp, err := a.ollama.hc.Do(req)

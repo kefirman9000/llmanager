@@ -50,6 +50,7 @@ function toast(msg, isErr) {
 }
 
 function modal(html, onMount) {
+  $("#modalBox").classList.remove("wide");
   $("#modalBox").innerHTML = html;
   $("#modal").hidden = false;
   const close = () => ($("#modal").hidden = true);
@@ -1001,22 +1002,66 @@ async function renderChat(el) {
   if (!el.dataset.built) {
     el.dataset.built = "1";
     el.innerHTML = `<div class="chat">
-      <div class="chat-list"><div class="chat-list-head"><button class="btn primary" id="newChat" style="width:100%">＋ New chat</button></div><div class="chat-items" id="chatItems"></div></div>
+      <div class="chat-list"><div class="chat-list-head"><button class="btn primary" id="newChat" style="width:100%">＋ New chat</button>
+        <input type="search" id="chatSearch" placeholder="🔍 Search chats" style="width:100%;margin-top:8px"></div><div class="chat-items" id="chatItems"></div></div>
       <div class="chat-main">
-        <div class="chat-top"><b id="chatTitle">New chat</b><span class="spacer"></span>
-          <label class="row small muted" title="Let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠 Think</label>
+        <div class="chat-top"><b id="chatTitle" title="Double-click to rename">New chat</b><button class="btn ghost sm" id="chatMenuBtn" title="Rename, export, characters">⋯</button><div class="menu" id="chatMenu" hidden></div><span class="spacer"></span>
+          <select id="chatChar" title="Character: who answers, and the instructions it follows"></select>
+          <button class="btn ghost sm" id="chatAddChar" title="Add another character to this chat (a group chat, each with their own voice)">👥＋</button><div class="menu" id="castMenu" hidden></div>
+          <label class="row small muted" title="Think: let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠</label>
           <span class="small muted" id="voiceStarting" hidden><span class="spin"></span> Starting voice…</span>
-          <label class="row small muted" title="Read each new reply aloud as it's written"><input type="checkbox" id="chatAutoRead"> 🔊 Auto-read</label>
-          <select id="chatVoice" title="Voice for reading replies aloud. 🐦 voices are your own, from Mynah"></select>
+          <label class="row small muted" title="Auto-read: read each new reply aloud as it's written"><input type="checkbox" id="chatAutoRead"> 🔊</label>
+          <select id="chatVoice" title="Voice for reading replies aloud (this chat remembers it). 🐦 voices are your own, from Mynah"></select>
+          <button class="btn sm" id="chatTalk" title="Voice chat: talk, hear the answer, talk again. Hands-free.">🗣 Talk</button>
           <select id="chatModel"></select></div>
+        <div class="cast-bar" id="castBar" hidden></div>
         <div class="chat-scroll" id="chatScroll"><div class="chat-inner" id="chatMsgs"></div></div>
-        <div class="chat-input"><div id="chatFiles" class="row wrap" style="max-width:820px;margin:0 auto 6px;gap:6px"></div><div class="composer">
-          <button class="btn ghost sm" id="chatAttach" title="Attach files">📎</button><input type="file" id="chatFileIn" multiple hidden>
-          <textarea id="chatIn" rows="1" placeholder="Ask anything, or paste code…  (Enter to send, Shift+Enter for a new line, Esc to stop)"></textarea>
+        <div class="chat-input"><div id="chatFiles" class="row wrap" style="max-width:820px;margin:0 auto 6px;gap:6px"></div>
+          <div class="talk-state" id="talkState" hidden><span class="talk-label"></span><span class="talk-bar"><i></i></span><button class="link small" id="talkCancel">Cancel</button></div>
+          <div class="composer">
+          <button class="btn ghost sm" id="chatAttach" title="Attach files or pictures (you can also paste or drop pictures)">📎</button><input type="file" id="chatFileIn" multiple hidden>
+          <textarea id="chatIn" rows="1" placeholder="Ask anything, paste code or a picture…  (Enter to send, Shift+Enter for a new line, Esc to stop)"></textarea>
+          <button class="btn ghost sm mic" id="chatMic" title="Hold to talk, let go to send. Or click once to talk, and it stops when you do.">🎤</button>
           <button class="btn primary" id="chatSend">Send</button></div>
           <div class="small faint" style="text-align:center;margin-top:6px">Runs entirely on this computer. To let the AI edit your project files, use Start coding on the Home page.</div></div>
       </div></div>`;
-    $("#newChat").onclick = () => { if (chat.streaming) return; stopReading(); chat.cur = null; localStorage.removeItem("chatOpen"); drawChat(); $("#chatIn").focus(); };
+    $("#newChat").onclick = () => {
+      if (chat.streaming) return;
+      stopReading(); localStorage.removeItem("chatOpen");
+      const ch = charById(chat.char);
+      chat.cur = ch && ch.greeting ? newChatObj() : null;
+      drawCharPicker(); drawVoicePicker(); drawCast(); drawChatList(); drawChat(); $("#chatIn").focus();
+    };
+    $("#chatSearch").oninput = (e) => { clearTimeout(searchTimer); const q = e.target.value; searchTimer = setTimeout(() => runChatSearch(q), 250); };
+    $("#chatTitle").ondblclick = () => chat.cur && chat.cur.id && renameChat(chat.cur.id, chat.cur.title);
+    $("#chatMenuBtn").onclick = (e) => chatMenu(e.currentTarget);
+    $("#chatChar").onchange = (e) => pickCharacter(e.target.value);
+    $("#chatAddChar").onclick = (e) => castMenu(e.currentTarget);
+    $("#chatTalk").onclick = () => talkToggle();
+    $("#talkCancel").onclick = () => { if (talk.on) talkStop(); else micStop(false); };
+    // 🎤: hold to talk (let go to send), or click once and it stops when you do.
+    const mic = $("#chatMic");
+    let downAt = 0, holdTimer = null, holding = false;
+    mic.onpointerdown = async (e) => {
+      e.preventDefault();
+      if (talk.on) return toast("Voice chat is on. It's listening already.");
+      if (talk.mic) { micStop(true); return; }
+      downAt = Date.now(); holding = false;
+      holdTimer = setTimeout(() => { holding = true; }, 350);
+      await micStart("hold");
+    };
+    const up = () => {
+      clearTimeout(holdTimer);
+      if (!talk.mic || !downAt) return;
+      if (holding || Date.now() - downAt > 350) micStop(true);   // held: send now
+      else talk.mic.autoStop = true;                            // clicked: stop when you stop talking
+      downAt = 0;
+    };
+    mic.onpointerup = up; mic.onpointerleave = () => { if (downAt && holding) up(); };
+    $("#chatIn").addEventListener("paste", (e) => {
+      const files = [...(e.clipboardData && e.clipboardData.files || [])].filter(isImage);
+      if (files.length) { e.preventDefault(); attachImages(files); }
+    });
     const ta = $("#chatIn");
     ta.oninput = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
     ta.onkeydown = (e) => {
@@ -1029,14 +1074,32 @@ async function renderChat(el) {
     $("#chatFileIn").onchange = async (e) => { await attachFiles([...e.target.files].map((f) => ({ file: f, path: f.name }))); e.target.value = ""; };
     $("#chatThink").checked = chat.think;
     $("#chatThink").onchange = (e) => { chat.think = e.target.checked; localStorage.setItem("chatThink", chat.think ? "1" : "0"); };
-    $("#chatVoice").onchange = (e) => { stopReading(); voice.sel = e.target.value; if (!voice.sel) voice.auto = false; saveVoice(); drawVoicePicker(); if (voice.sel.startsWith("mynah:")) voiceReady(); };
+    $("#chatVoice").onchange = (e) => {
+      stopReading();
+      const v = e.target.value;
+      voice.sel = v; if (!v) voice.auto = false; saveVoice();          // default for new chats
+      if (chat.cur) { chat.cur.voice = v; if (chat.cur.id) act("chat-set", { id: chat.cur.id, voice: v }); }  // and this chat's voice
+      drawVoicePicker();
+      if (v.startsWith("mynah:")) voiceReady(v).then((ok) => ok && warmVoice(v));
+    };
     $("#chatAutoRead").onchange = (e) => { voice.auto = e.target.checked; if (!voice.auto) stopReading(); saveVoice(); };
     $("#chatMsgs").addEventListener("click", (e) => {
+      const rg = e.target.closest("[data-regen]");
+      if (rg) { regenerate(); return; }
+      const ed = e.target.closest("[data-edit]");
+      if (ed) { editMessage(+ed.dataset.edit); return; }
+      // Click a sentence while it's being read (or Alt+click any time) to read from there.
+      const bub = e.target.closest(".msg.assistant .bubble");
+      if (bub && !e.target.closest("button, a, pre, .codeblock") && !String(window.getSelection() || "")) {
+        const idx = +bub.closest("[data-msgidx]").dataset.msgidx;
+        const key = `c-${chat.cur.id || "new"}-${idx}`;
+        if (activeReader(key) || e.altKey) { if (jumpRead(key, e.clientX, e.clientY)) return; }
+      }
       const sb = e.target.closest("[data-saveaudio]");
       if (sb) {
         const idx = +sb.dataset.saveaudio.split("-").pop();
         const m = chat.cur && chat.cur.messages[idx];
-        if (m) saveReplyAudio(sb, m.content);
+        if (m) saveReplyAudio(sb, m.content, sb.dataset.saveaudio);
         return;
       }
       const rb = e.target.closest("[data-read]");
@@ -1051,7 +1114,7 @@ async function renderChat(el) {
       const sg = e.target.closest("[data-suggest]");
       if (sg) { $("#chatIn").value = sg.dataset.suggest; sendChat(); }
     });
-    await loadChats();
+    await Promise.all([loadChats(), loadChars()]);
     // Reopen the chat you had open last time (or the newest one), scrolled to the end.
     if (!chat.cur && chat.list.length) {
       const saved = localStorage.getItem("chatOpen");
@@ -1063,9 +1126,12 @@ async function renderChat(el) {
   }
   updateChatModels();
   drawVoicePicker();
+  drawCharPicker();
+  drawCast();
   drawChatList();
   drawChat();
   scrollChatEnd();
+  warmVoice();
 }
 
 // Open a saved chat and jump to its newest message.
@@ -1075,7 +1141,8 @@ async function openChat(id) {
   chat.cur = c;
   if (c.model) chat.model = c.model;
   try { localStorage.setItem("chatOpen", c.id); } catch {}
-  updateChatModels(); drawChatList(); drawChat(); scrollChatEnd();
+  updateChatModels(); drawCharPicker(); drawVoicePicker(); drawCast(); drawChatList(); drawChat(); scrollChatEnd();
+  warmVoice();
 }
 
 // Scroll to the bottom once the page has laid out (and again after late layout like code highlighting).
@@ -1088,10 +1155,15 @@ function scrollChatEnd() {
 function drawChatList() {
   const box = $("#chatItems");
   if (!box) return;
-  box.innerHTML = chat.list.length ? chat.list.map((c) => `<div class="chat-item ${chat.cur && chat.cur.id === c.id ? "on" : ""}" data-id="${esc(c.id)}"><span class="t">${esc(c.title || "Untitled")}</span><button class="x" data-del="${esc(c.id)}" title="Delete">✕</button></div>`).join("")
+  const item = (c, snip) => `<div class="chat-item ${chat.cur && chat.cur.id === c.id ? "on" : ""}" data-id="${esc(c.id)}"><span class="t">${c.character && charById(c.character) ? esc(charById(c.character).emoji || "🎭") + " " : ""}${esc(c.title || "Untitled")}${snip ? `<span class="snip">${esc(snip)}</span>` : ""}</span><button class="x" data-ren="${esc(c.id)}" title="Rename">✎</button><button class="x" data-del="${esc(c.id)}" title="Delete">✕</button></div>`;
+  if (chat.hits) {
+    box.innerHTML = chat.hits.length ? `<div class="small faint" style="padding:4px 10px">${chat.hits.length} chat${chat.hits.length > 1 ? "s" : ""} found</div>` + chat.hits.map((h) => item(h, h.snippet)).join("")
+      : `<div class="small faint" style="padding:8px 10px">No chats mention "${esc(chat.search)}".</div>`;
+  } else box.innerHTML = chat.list.length ? chat.list.map((c) => item(c)).join("")
     : `<div class="small faint" style="padding:8px 10px">Your chats will appear here.</div>`;
+  box.querySelectorAll("[data-ren]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const c = chat.list.find((x) => x.id === b.dataset.ren); renameChat(b.dataset.ren, c ? c.title : ""); }));
   box.querySelectorAll(".chat-item").forEach((it) => (it.onclick = async (e) => {
-    if (e.target.closest("[data-del]")) return;
+    if (e.target.closest("[data-del], [data-ren]")) return;
     if (chat.streaming) return;
     stopReading();
     await openChat(it.dataset.id);
@@ -1170,16 +1242,18 @@ document.addEventListener("click", async (e) => {
 
 // ----- Read aloud: Windows voices, or your own cloned voices from Mynah -----
 const voice = {
-  sel: localStorage.getItem("voiceSel") || "",          // "" (off) | "win:<name>" | "mynah:<name>"
+  sel: localStorage.getItem("voiceSel") || "",          // default for new chats: "" (off) | "win:<name>" | "mynah:<name>"
   auto: localStorage.getItem("voiceAuto") === "1",       // read new replies as they arrive
   style: localStorage.getItem("voiceStyle") || "Normal", // Mynah speaking style
   speed: +(localStorage.getItem("voiceSpeed") || 1),
-  info: null, winVoices: [], reader: null, starting: false,
+  micSend: localStorage.getItem("micSend") !== "0",     // send what you say right away
+  info: null, winVoices: [], reader: null, starting: false, hl: null,
 };
 function saveVoice() {
   try {
     localStorage.setItem("voiceSel", voice.sel); localStorage.setItem("voiceAuto", voice.auto ? "1" : "0");
     localStorage.setItem("voiceStyle", voice.style); localStorage.setItem("voiceSpeed", String(voice.speed));
+    localStorage.setItem("micSend", voice.micSend ? "1" : "0");
   } catch {}
 }
 function loadWinVoices() {
@@ -1189,6 +1263,19 @@ function loadWinVoices() {
 if (window.speechSynthesis) { loadWinVoices(); speechSynthesis.onvoiceschanged = () => { loadWinVoices(); drawVoicePicker(); }; }
 async function refreshVoiceInfo() { try { voice.info = await api("/api/action", { action: "voice-info" }); } catch { voice.info = null; } drawVoicePicker(); return voice.info; }
 function mynahVoices() { const i = voice.info; return i ? (i.running && i.mynah ? i.mynah.voices : i.folderVoice) || [] : []; }
+
+// The voice for the open chat: its own voice, else its character's, else the default.
+function currentVoice() {
+  if (chat.cur && chat.cur.voice) return chat.cur.voice;
+  const ch = charById((chat.cur && chat.cur.character) || chat.char);
+  if (ch && ch.voice) return ch.voice;
+  return voice.sel;
+}
+function warmVoice(sel) {
+  sel = sel || currentVoice();
+  if (sel && sel.startsWith("mynah:") && voice.info && voice.info.running)
+    api("/api/action", { action: "voice-warm", voice: sel.slice(6), style: voice.style }).catch(() => {});
+}
 
 // Plain words to say: no code, no markdown symbols.
 function speakable(mdText) {
@@ -1208,15 +1295,91 @@ function speakable(mdText) {
     .replace(/[#*_~>|]/g, " ");
   return t.replace(/\s+/g, " ").trim();
 }
-// Sentences grouped into pieces of up to ~220 characters.
+const SENT_RE = /[^.!?…]+(?:[.!?…]+["')\]]*|$)/g;
+// Sentences grouped into pieces of up to ~220 characters. The first piece is a
+// single sentence, so speaking starts as soon as possible.
 function speechPieces(text, final) {
-  const sents = text.match(/[^.!?…]+(?:[.!?…]+["')\]]*|$)/g) || [];
+  const sents = text.match(SENT_RE) || [];
   let done = sents.map((s) => s.trim()).filter(Boolean);
   if (!final && done.length && !/[.!?…]["')\]]*$/.test(done[done.length - 1])) done = done.slice(0, -1);
   const out = [];
   for (const s of done) {
-    if (out.length && out[out.length - 1].length + s.length < 220) out[out.length - 1] += " " + s;
+    if (out.length > 1 && out[out.length - 1].length + s.length < 220) out[out.length - 1] += " " + s;
     else out.push(s);
+  }
+  return out;
+}
+
+// ----- following along: highlight the sentence being read -----
+const canHighlight = !!(window.CSS && CSS.highlights && window.Highlight);
+function bubbleFor(key) {
+  const idx = +String(key).split("-").pop();
+  return document.querySelector(`#chatMsgs [data-msgidx="${idx}"] .bubble`);
+}
+// Letters and digits of the visible text (not code), with where each one is.
+function textMap(bubble) {
+  const map = []; let norm = "";
+  const w = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("pre, .codeblock-head, button, textarea") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  for (let n = w.nextNode(); n; n = w.nextNode()) {
+    const t = n.data;
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i];
+      if (/[\p{L}\p{N}]/u.test(c)) { norm += c.toLowerCase(); map.push([n, i]); }
+    }
+  }
+  return { norm, map };
+}
+const normText = (t) => (t.match(/[\p{L}\p{N}]/gu) || []).join("").toLowerCase();
+function locate(bubble, text, from) {
+  const { norm, map } = textMap(bubble);
+  const want = normText(text);
+  if (!want || !norm) return null;
+  const head = want.slice(0, 24);
+  let start = norm.indexOf(head, from || 0);
+  if (start < 0) start = norm.indexOf(head);
+  if (start < 0) return null;
+  let end = start + want.length - 1;
+  const tail = want.slice(-12);
+  const t = norm.indexOf(tail, start + Math.max(0, want.length - 40));
+  if (t >= 0 && t - start < want.length + 40) end = t + tail.length - 1;
+  end = Math.min(end, map.length - 1);
+  const r = document.createRange();
+  r.setStart(map[start][0], map[start][1]);
+  r.setEnd(map[end][0], map[end][1] + 1);
+  return { range: r, pos: start };
+}
+function highlightPiece(key, text) {
+  voice.hl = text ? { key, text, pos: voice.hl && voice.hl.key === key ? voice.hl.pos : 0 } : null;
+  applyHighlight();
+}
+function applyHighlight() {
+  if (!canHighlight) return;
+  CSS.highlights.delete("reading");
+  const h = voice.hl;
+  if (!h) return;
+  if (h.text === "(code shown on screen.)") return;
+  const b = bubbleFor(h.key);
+  if (!b) return;
+  const f = locate(b, h.text, h.pos);
+  if (!f) return;
+  h.pos = f.pos;
+  CSS.highlights.set("reading", new Highlight(f.range));
+}
+// Pieces to read, straight from what's on screen (so clicking can jump to them).
+function domPieces(bubble) {
+  const sel = "p, li, h1, h2, h3, h4, h5, h6, td, th, .codeblock";
+  let blocks = [...bubble.querySelectorAll(sel)].filter((el) => el.classList.contains("codeblock") || (!el.querySelector(sel) && !el.closest(".codeblock")));
+  if (!blocks.length) blocks = [bubble];
+  const out = [];
+  for (const el of blocks) {
+    if (el.classList.contains("codeblock")) { out.push({ text: "(code shown on screen.)", el }); continue; }
+    const text = el.textContent.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    for (const s of (text.match(SENT_RE) || []).map((x) => x.trim()).filter(Boolean)) {
+      const last = out[out.length - 1];
+      if (out.length > 1 && last.el === el && last.text.length + s.length < 220) last.text += " " + s;
+      else out.push({ text: s, el });
+    }
   }
   return out;
 }
@@ -1224,7 +1387,7 @@ function speechPieces(text, final) {
 class Reader {
   constructor(sel, onEnd) {
     this.sel = sel; this.onEnd = onEnd; this.queue = []; this.taken = 0; this.final = false;
-    this.stopped = false; this.playing = false; this.audio = null; this.fetches = []; this.text = "";
+    this.stopped = false; this.playing = false; this.audio = null; this.fetches = []; this.text = ""; this.ends = [];
   }
   // Give it the reply so far; it speaks each finished sentence once.
   feed(mdText, final) {
@@ -1238,35 +1401,49 @@ class Reader {
     this.final = final;
     this.pump();
   }
+  // Read a ready-made list of pieces (used by Read aloud and click-to-jump).
+  feedPieces(list) { this.queue.push(...list); this.final = true; this.pump(); }
   stop() {
     this.stopped = true; this.queue = [];
     if (this.audio) { this.audio.pause(); this.audio = null; }
     if (window.speechSynthesis) speechSynthesis.cancel();
     this.finish();
   }
-  finish() { if (!this.ended) { this.ended = true; this.onEnd && this.onEnd(this); } }
+  finish() {
+    if (this.ended) return;
+    this.ended = true;
+    if (voice.hl && voice.hl.key === this.key) highlightPiece(null);
+    this.onEnd && this.onEnd(this);
+    for (const f of this.ends.splice(0)) { try { f(); } catch (e) { console.error(e); } }
+    if (!this.stopped && this.afterEnd) this.afterEnd();
+  }
   pump() {
-    if (this.sel.startsWith("mynah:")) this.prefetch();
+    if (this.sel.startsWith("mynah:")) this.prefetch();   // get ready while someone else is still talking
+    if (this.blockedBy && !this.blockedBy.ended) return;
     if (!this.playing) this.playNext();
   }
   prefetch() {
     // Make the next two pieces while the current one plays.
     while (this.fetches.length < 2 && this.queue.length) {
       const text = this.queue.shift();
-      this.fetches.push(fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
+      const p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
         body: JSON.stringify({ text, voice: this.sel.slice(6), style: voice.style, speed: voice.speed }) })
-        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); }));
+        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); });
+      p.catch(() => {});
+      this.fetches.push({ text, p });
     }
   }
   async playNext() {
-    if (this.stopped) return;
+    if (this.stopped || (this.blockedBy && !this.blockedBy.ended)) return;
     if (this.sel.startsWith("win:")) {
       if (!this.queue.length) { if (this.final) this.finish(); return; }
       this.playing = true;
-      const u = new SpeechSynthesisUtterance(this.queue.shift());
+      const text = this.queue.shift();
+      const u = new SpeechSynthesisUtterance(text);
       const v = voice.winVoices.find((x) => x.name === this.sel.slice(4));
       if (v) u.voice = v;
       u.rate = voice.speed;
+      u.onstart = () => highlightPiece(this.key, text);
       u.onend = u.onerror = () => { this.playing = false; this.playNext(); };
       speechSynthesis.speak(u);
       return;
@@ -1274,8 +1451,9 @@ class Reader {
     this.prefetch();
     if (!this.fetches.length) { if (this.final) this.finish(); return; }
     this.playing = true;
+    const { text, p } = this.fetches.shift();
     let blob;
-    try { blob = await this.fetches.shift(); }
+    try { blob = await p; }
     catch (e) { toast(e.message, true); this.stop(); return; }
     if (this.stopped) return;
     const url = URL.createObjectURL(blob);
@@ -1283,18 +1461,17 @@ class Reader {
     const next = () => { URL.revokeObjectURL(url); this.playing = false; this.audio = null; this.playNext(); };
     this.audio.onended = next; this.audio.onerror = next;
     this.prefetch();
+    highlightPiece(this.key, text);
     this.audio.play().catch(next);
   }
 }
 
-// Make sure the chosen voice can speak; starts Mynah in the background if needed.
-async function voiceReady() {
-  if (!voice.sel) { toast("Pick a voice first (the 🔈 menu at the top of the chat)", true); return false; }
-  if (voice.sel.startsWith("win:")) return !!window.speechSynthesis;
+// Make sure Mynah is running (starts it in the background if needed).
+async function ensureMynah(why) {
   let i = await refreshVoiceInfo();
   if (i && i.running && i.mynah.ready) return true;
   if (!i || (!i.running && !i.canStart)) {
-    toast(i && i.tooOld ? "Mynah needs an update to share its voices: Settings → Voice → Update Mynah" : "Mynah isn't running. Open Mynah, or set it up in Settings → Voice", true);
+    toast(i && i.tooOld ? "Mynah needs an update: Settings → Voice → Update Mynah" : `Mynah isn't running${why ? " (" + why + ")" : ""}. Open Mynah, or set it up in Settings → Voice`, true);
     return false;
   }
   if (!i.running) { try { await api("/api/action", { action: "mynah-start" }); } catch (e) { toast(e.message || String(e), true); return false; } }
@@ -1309,25 +1486,78 @@ async function voiceReady() {
   toast("Mynah didn't start in time. Try opening Mynah itself to see what's wrong.", true);
   return false;
 }
-function stopReading() { if (voice.reader) voice.reader.stop(); voice.reader = null; }
-function newReader(key) {
-  stopReading();
-  const r = new Reader(voice.sel, (rd) => { if (voice.reader === rd) { voice.reader = null; markReading(); } });
-  r.key = key; voice.reader = r; markReading();
+// Make sure the chosen voice can speak.
+async function voiceReady(sel) {
+  sel = sel || currentVoice();
+  if (!sel) { toast("Pick a voice first (the 🔈 menu at the top of the chat)", true); return false; }
+  if (sel.startsWith("win:")) return !!window.speechSynthesis;
+  return ensureMynah();
+}
+voice.chain = [];  // readers waiting their turn (group chats: one per character reply)
+function activeReader(key) { return voice.chain.find((r) => r.key === key && !r.ended); }
+function stopReading() {
+  const all = voice.chain.splice(0);
+  for (const r of all) r.stop();
+  voice.reader = null; highlightPiece(null); markReading();
+}
+// queued: wait for whatever is reading now to finish, instead of stopping it.
+function newReader(key, sel, queued) {
+  const prev = voice.chain.filter((r) => !r.ended).pop();
+  if (!queued) stopReading();
+  const r = new Reader(sel || currentVoice(), (rd) => {
+    voice.chain = voice.chain.filter((x) => x !== rd);
+    if (voice.reader === rd) voice.reader = voice.chain[voice.chain.length - 1] || null;
+    markReading();
+  });
+  r.key = key;
+  if (queued && prev) { r.blockedBy = prev; prev.ends.push(() => { r.blockedBy = null; r.pump(); }); }
+  voice.chain.push(r); voice.reader = r; markReading();
   return r;
 }
-async function readMessage(key, text) {
-  if (voice.reader && voice.reader.key === key) { stopReading(); markReading(); return; }
-  if (!(await voiceReady())) return;
-  newReader(key).feed(text, true);
+function voiceForKey(key) {
+  const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
+  return m && isGroup() ? voiceForChar(m.char || "") : currentVoice();
 }
-async function saveReplyAudio(btn, text) {
-  if (!voice.sel) return toast("Pick a voice first (the 🔈 menu at the top of the chat)", true);
+async function readMessage(key, text, startAt) {
+  if (startAt === undefined && activeReader(key)) { stopReading(); return; }
+  const sel = voiceForKey(key);
+  if (!(await voiceReady(sel))) return;
+  const b = bubbleFor(key);
+  const pieces = b ? domPieces(b).map((p) => p.text) : speechPieces(speakable(text), true);
+  voice.hl = null;
+  newReader(key, sel).feedPieces(pieces.slice(startAt || 0));
+}
+// Click a sentence while it's reading (or Alt+click any time) to read from there.
+function jumpRead(key, x, y) {
+  const b = bubbleFor(key);
+  if (!b) return false;
+  let node, off;
+  if (document.caretPositionFromPoint) { const p = document.caretPositionFromPoint(x, y); if (!p) return false; node = p.offsetNode; off = p.offset; }
+  else if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(x, y); if (!r) return false; node = r.startContainer; off = r.startOffset; }
+  else return false;
+  if (!b.contains(node)) return false;
+  const pieces = domPieces(b);
+  // Find the piece whose text contains the clicked point.
+  const el = (node.nodeType === 3 ? node.parentElement : node).closest("p, li, h1, h2, h3, h4, h5, h6, td, th, .codeblock") || b;
+  const inEl = pieces.map((p, i) => [p, i]).filter(([p]) => p.el === el);
+  if (!inEl.length) return false;
+  // Characters before the click inside this block.
+  const pre = document.createRange(); pre.setStart(el, 0); pre.setEnd(node, off);
+  const before = pre.toString().replace(/\s+/g, " ").trimStart().length;
+  let acc = 0, pick = inEl[0][1];
+  for (const [p, i] of inEl) { if (before >= acc) pick = i; acc += p.text.length + 1; }
+  const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
+  readMessage(key, m ? m.content : "", pick);
+  return true;
+}
+async function saveReplyAudio(btn, text, key) {
+  const sel = key ? voiceForKey(key) : currentVoice();
+  if (!sel) return toast("Pick a voice first (the 🔈 menu at the top of the chat)", true);
   const pieces = speechPieces(speakable(text), true);
   if (!pieces.length) return toast("There's nothing to say in that reply", true);
   if (jobFor("voice-save")) return toast("Already saving one. Wait for it to finish.", true);
   const title = (chat.cur && chat.cur.title) || "Chat reply";
-  const j = await act("voice-save", { pieces, voice: voice.sel, style: voice.style, speed: voice.speed, title });
+  const j = await act("voice-save", { pieces, voice: sel, style: voice.style, speed: voice.speed, title });
   if (!j) return;
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…';
   const t = setInterval(() => {
@@ -1349,46 +1579,193 @@ async function saveReplyAudio(btn, text) {
 }
 function markReading() {
   document.querySelectorAll("[data-read]").forEach((b) => {
-    const on = voice.reader && voice.reader.key === b.dataset.read;
+    const on = !!activeReader(b.dataset.read);
     b.textContent = on ? "⏹ Stop" : "🔊 Read aloud"; b.classList.toggle("on", !!on);
   });
 }
+
+// ----- talking: 🎤 hold to talk, and hands-free voice chat -----
+const talk = { on: false, mic: null, state: "", };
+class Mic {
+  // autoStop: end by itself after you stop talking. waitForSpeech: don't count silence before you start.
+  async start({ autoStop, waitForSpeech, onLevel, onEnd }) {
+    this.onEnd = onEnd; this.autoStop = autoStop; this.chunks = []; this.pre = []; this.heard = false;
+    this.silence = 0; this.noise = Infinity; this.frames = 0; this.done = false;
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    this.ctx = new AudioContext();
+    const src = this.ctx.createMediaStreamSource(this.stream);
+    this.proc = this.ctx.createScriptProcessor(4096, 1, 1);
+    src.connect(this.proc); this.proc.connect(this.ctx.destination);
+    const frameSec = 4096 / this.ctx.sampleRate;
+    this.proc.onaudioprocess = (e) => {
+      if (this.done) return;
+      const d = new Float32Array(e.inputBuffer.getChannelData(0));
+      let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
+      const rms = Math.sqrt(sum / d.length);
+      this.frames++;
+      // Background noise = the quietest moment so far (so talking straight away doesn't raise the bar).
+      this.noise = Math.min(this.noise, Math.max(rms, 0.002));
+      const speaking = rms > Math.max(0.015, this.noise * 3);
+      onLevel && onLevel(Math.min(1, rms * 12), speaking);
+      if (waitForSpeech && !this.heard) {
+        this.pre.push(d); if (this.pre.length > 4) this.pre.shift();   // keep ~0.4 s before you start
+        if (speaking) { this.heard = true; this.chunks.push(...this.pre); this.pre = []; }
+        return;
+      }
+      if (speaking) { this.heard = true; this.silence = 0; } else this.silence += frameSec;
+      this.chunks.push(d);
+      const total = this.chunks.length * frameSec;
+      if ((this.autoStop && this.heard && this.silence > 1.4) || total > 120) this.finish();
+    };
+  }
+  finish() { if (this.done) return; this.done = true; const r = this.result(); this.close(); this.onEnd && this.onEnd(r); }
+  cancel() { this.done = true; this.close(); }
+  close() {
+    try { this.proc && this.proc.disconnect(); } catch {}
+    try { this.stream && this.stream.getTracks().forEach((t) => t.stop()); } catch {}
+    try { this.ctx && this.ctx.close(); } catch {}
+  }
+  // 16 kHz mono 16-bit WAV of what was recorded.
+  result() {
+    if (!this.heard || !this.chunks.length) return null;
+    const rate = this.ctx.sampleRate, n = this.chunks.reduce((a, c) => a + c.length, 0);
+    const all = new Float32Array(n); let o = 0; for (const c of this.chunks) { all.set(c, o); o += c.length; }
+    const ratio = rate / 16000, outN = Math.floor(n / ratio), pcm = new Int16Array(outN);
+    for (let i = 0; i < outN; i++) {
+      const a = Math.floor(i * ratio), b = Math.min(n, Math.floor((i + 1) * ratio));
+      let s = 0; for (let j = a; j < b; j++) s += all[j];
+      const v = Math.max(-1, Math.min(1, s / Math.max(1, b - a)));
+      pcm[i] = v < 0 ? v * 32768 : v * 32767;
+    }
+    const buf = new ArrayBuffer(44 + pcm.length * 2), dv = new DataView(buf);
+    const w = (p, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(p + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVEfmt "); dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+    new Int16Array(buf, 44).set(pcm);
+    return new Blob([buf], { type: "audio/wav" });
+  }
+}
+function setTalkState(state, level) {
+  talk.state = state;
+  const box = $("#talkState");
+  if (!box) return;
+  box.hidden = !state;
+  const label = { waiting: "🎙 Listening… start talking", recording: "🔴 Listening…", thinking: "✍ Writing down what you said…", hold: "🔴 Recording… let go to send" }[state] || "";
+  box.querySelector(".talk-label").textContent = label;
+  if (level !== undefined) box.querySelector(".talk-bar i").style.width = Math.round(level * 100) + "%";
+  const mb = $("#chatMic"); if (mb) mb.classList.toggle("on", !!state && state !== "thinking");
+  const tb = $("#chatTalk"); if (tb) tb.classList.toggle("on", talk.on);
+}
+async function transcribe(blob) {
+  setTalkState("thinking");
+  try {
+    const r = await fetch("/api/voice/listen", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "audio/wav" }, body: blob });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Couldn't understand the recording.");
+    return (j.text || "").trim();
+  } finally { setTalkState(""); }
+}
+async function useSpoken(text, auto) {
+  if (!text) { toast("Didn't catch that. Try again a little closer to the microphone."); return false; }
+  const ta = $("#chatIn");
+  ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + text;
+  ta.oninput && ta.oninput();
+  if (auto || voice.micSend) { await sendChat(true); return true; }
+  ta.focus();
+  return false;
+}
+async function micStart(mode) {
+  if (talk.mic) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast("This window can't use the microphone.", true);
+  if (!(await ensureMynah("it turns your speech into text"))) return;
+  if (voice.info && !voice.info.canListen && !(voice.info.mynah && (voice.info.mynah.features || []).includes("listen"))) {
+    toast("Mynah needs an update to understand speech: Settings → Voice → Update Mynah", true); return;
+  }
+  warmVoice();
+  const mic = new Mic();
+  talk.mic = mic;
+  try {
+    await mic.start({
+      autoStop: mode !== "hold", waitForSpeech: mode === "handsfree",
+      onLevel: (lv, speaking) => setTalkState(mode === "hold" ? "hold" : mode === "handsfree" && !mic.heard ? "waiting" : "recording", lv),
+      onEnd: async (blob) => {
+        talk.mic = null; setTalkState("");
+        if (!blob) { if (mode === "handsfree" && talk.on) return talkListen(); toast("Didn't hear anything."); return; }
+        let text = "";
+        try { text = await transcribe(blob); } catch (e) { toast(e.message, true); if (mode === "handsfree") talkStop(); return; }
+        const sent = await useSpoken(text, mode === "handsfree");
+        if (mode === "handsfree" && talk.on && !sent) talkListen();
+      },
+    });
+    setTalkState(mode === "hold" ? "hold" : mode === "handsfree" ? "waiting" : "recording", 0);
+  } catch (e) {
+    talk.mic = null; setTalkState("");
+    toast(e && e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this app (the camera/mic icon in the address area, or Windows Settings → Privacy → Microphone)." : "Couldn't use the microphone: " + (e.message || e), true);
+    if (mode === "handsfree") talkStop();
+  }
+}
+function micStop(send) { const m = talk.mic; if (!m) return; if (send) m.finish(); else { m.cancel(); talk.mic = null; setTalkState(""); } }
+function talkListen() { if (talk.on && !chat.streaming && !talk.mic) micStart("handsfree"); }
+function talkStop() { talk.on = false; micStop(false); setTalkState(""); }
+async function talkToggle() {
+  if (talk.on) { talkStop(); stopReading(); return; }
+  if (!currentVoice()) toast("Tip: pick a voice (🔈) to hear the answers out loud.");
+  talk.on = true; setTalkState("");
+  talkListen();
+}
+
 function drawVoiceCard() {
   const box = $("#voiceCard");
   if (!box) return;
   const i = voice.info;
   if (!i) return;
   const upd = jobFor("mynah-update");
+  const feats = (i.running && i.mynah.features) || [];
   let state;
-  if (i.running) state = `<span class="badge ok">● Running${i.mynah.background ? " in the background" : ""}</span> <span class="small muted">Mynah ${esc(i.mynah.version)}${i.mynah.ready ? (i.mynah.device === "cuda" ? " · on your graphics card" : " · on the processor (slow)") : " · loading the voice engine…"}</span>`;
+  if (i.running) state = `<span class="badge ok">● Running${i.mynah.background ? " in the background" : ""}</span> <span class="small muted">Mynah ${esc(i.mynah.version)}${!i.mynah.ready ? " · loading the voice engine…" : !i.mynah.loaded ? " · resting (memory freed; loads again when needed)" : i.mynah.device === "cuda" ? " · on your graphics card" : " · on the processor"}</span>`;
   else if (!i.dir) state = `<span class="badge warn">Not found</span>`;
-  else if (i.tooOld) state = `<span class="badge warn">Needs an update</span> <span class="small muted">Version ${esc(i.version)} can't share its voices yet. Update to 1.3 or newer.</span>`;
+  else if (i.tooOld) state = `<span class="badge warn">Needs an update</span> <span class="small muted">Version ${esc(i.version)} can't share its voices yet. Update to 1.4 or newer.</span>`;
   else if (!i.installed) state = `<span class="badge warn">Setup not finished</span> <span class="small muted">Start Mynah once with Start Mynah.bat.</span>`;
-  else state = `<span class="badge">Not running</span> <span class="small muted">Version ${esc(i.version)}. It starts in the background when a 🐦 voice needs to speak.</span>`;
+  else state = `<span class="badge">Not running</span> <span class="small muted">Version ${esc(i.version)}. It starts in the background when needed.</span>`;
+  const old = (i.running ? !feats.includes("listen") : i.dir && !i.canListen);
   const voices = mynahVoices();
   const styles = (i.running && i.mynah.styles) || ["Normal", "Calm", "Expressive", "Very dramatic"];
-  box.innerHTML = `<h2>Voice (read chats aloud)</h2>
-    <p class="small muted" style="margin-top:-6px">Pick a voice at the top of the Chat page, then press 🔊 Read aloud under a reply, or turn on Auto-read. Windows voices work straight away. 🐦 voices are your own cloned voices from <button class="link" data-url="https://github.com/kefirman9000/mynah">Mynah</button>.</p>
+  const seg = (attr, cur, opts) => `<div class="seg">${opts.map(([v, l]) => `<button data-${attr}="${v}" class="${String(cur) === String(v) ? "on" : ""}">${l}</button>`).join("")}</div>`;
+  box.innerHTML = `<h2>Voice</h2>
+    <p class="small muted" style="margin-top:-6px">Pick a voice at the top of the Chat page (each chat remembers its own). Press 🔊 Read aloud under a reply, or turn on Auto-read. Hold 🎤 to talk, or turn on 🗣 Voice chat to talk back and forth. 🐦 voices are your own, from <button class="link" data-url="https://github.com/kefirman9000/mynah">Mynah</button>, which also turns your speech into text, all on this PC.</p>
+    ${old ? `<div class="banner warn"><div class="banner-icon">⬆</div><div class="spacer"><b>Update Mynah to 1.4</b><div class="small muted">It's needed for talking (🎤), MP3 saving, faster first words and the memory options below.</div></div></div>` : ""}
     <div class="setting"><div class="setting-body"><div class="setting-title">Mynah</div><div class="setting-text">${state}</div>
       <div class="setting-text mono" style="word-break:break-all">${i.dir ? esc(i.dir) : "Not found in Documents, Downloads or Desktop."}</div>
       ${voices.length ? `<div class="setting-text">Your voices: ${voices.map((v) => `<span class="badge">🐦 ${esc(v)}</span>`).join(" ")}</div>` : i.dir ? `<div class="setting-text">No saved voices yet. Make one in Mynah first.</div>` : ""}</div>
       <div class="row wrap" style="flex:none;justify-content:flex-end;max-width:300px">
-        ${i.dir ? `<button class="btn ${i.tooOld ? "primary" : ""} sm" id="mynahUpdate" ${upd || S.offline ? "disabled" : ""}>${upd ? '<span class="spin"></span> Updating…' : "⬇ Update Mynah"}</button>` : ""}
+        ${i.dir ? `<button class="btn ${i.tooOld || old ? "primary" : ""} sm" id="mynahUpdate" ${upd || S.offline ? "disabled" : ""}>${upd ? '<span class="spin"></span> Updating…' : "⬇ Update Mynah"}</button>` : ""}
         ${i.canStart && !i.running ? `<button class="btn sm" id="mynahStart">Start now</button>` : ""}
+        ${i.running && i.mynah.loaded && feats.includes("unload") ? `<button class="btn sm" id="mynahUnload" title="Free Mynah's memory now. It loads again the next time it speaks or listens.">Free memory</button>` : ""}
         <button class="btn sm" id="mynahFind">Find it</button><button class="btn sm" id="mynahPick">Choose…</button>
       </div></div>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Where Mynah runs</div><div class="setting-text">${i.place === "cpu" ? "On the processor: slower to speak, but leaves all the graphics memory for your AI model." : i.place === "gpu" ? "Always on the graphics card: fastest, but uses about 3 to 5 GB next to your AI model." : "On the graphics card, but it steps aside (frees its memory) when a big AI model wouldn't fit next to it, then loads again when it next speaks."}</div></div>
+      ${seg("vplace", i.place, [["auto", "Auto"], ["gpu", "Graphics card"], ["cpu", "Processor"]])}</div>
     <div class="setting"><div class="setting-body"><div class="setting-title">Speaking style</div><div class="setting-text">For 🐦 Mynah voices.</div></div>
-      <div class="seg">${styles.map((st) => `<button data-vstyle="${esc(st)}" class="${voice.style === st ? "on" : ""}">${esc(st)}</button>`).join("")}</div></div>
+      ${seg("vstyle", voice.style, styles.map((s) => [esc(s), esc(s)]))}</div>
     <div class="setting"><div class="setting-body"><div class="setting-title">Speed</div><div class="setting-text">How fast replies are read.</div></div>
-      <div class="seg">${[[0.85, "Slower"], [1, "Normal"], [1.15, "Faster"], [1.3, "Fast"]].map(([v, l]) => `<button data-vspeed="${v}" class="${Math.abs(voice.speed - v) < 0.01 ? "on" : ""}">${l}</button>`).join("")}</div></div>
-    <p class="small faint" style="margin-bottom:0">Mynah's voice engine uses about 3 to 5 GB of graphics memory next to your AI model. When this app starts it, it closes again after 30 minutes without use.</p>`;
+      ${seg("vspeed", [0.85, 1, 1.15, 1.3].find((v) => Math.abs(voice.speed - v) < 0.01) || 1, [[0.85, "Slower"], [1, "Normal"], [1.15, "Faster"], [1.3, "Fast"]])}</div>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Save audio as</div><div class="setting-text">MP3 files are about 10 times smaller (needs Mynah 1.4 running; otherwise WAV).</div></div>
+      ${seg("vfmt", i.saveWav ? "wav" : "mp3", [["mp3", "MP3"], ["wav", "WAV"]])}</div>
+    <label class="setting"><div class="setting-body"><div class="setting-title">Send what I say right away</div><div class="setting-text">After you talk with 🎤, send it straight away. Turn off to check the words first. (Voice chat always sends.)</div></div>
+      <input type="checkbox" class="switch" id="vMicSend" ${voice.micSend ? "checked" : ""}></label>
+    <p class="small faint" style="margin-bottom:0">When this app starts Mynah, it closes again after 30 minutes without use. The speech-to-text model downloads once, the first time you talk (about 1.6 GB).</p>`;
   box.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
   box.querySelectorAll("[data-vstyle]").forEach((b) => (b.onclick = () => { voice.style = b.dataset.vstyle; saveVoice(); drawVoiceCard(); }));
   box.querySelectorAll("[data-vspeed]").forEach((b) => (b.onclick = () => { voice.speed = +b.dataset.vspeed; saveVoice(); drawVoiceCard(); }));
+  box.querySelectorAll("[data-vplace]").forEach((b) => (b.onclick = async () => { await act("mynah-device", { place: b.dataset.vplace }); refreshVoiceInfo().then(drawVoiceCard); }));
+  box.querySelectorAll("[data-vfmt]").forEach((b) => (b.onclick = async () => { await act("voice-save-format", { wav: b.dataset.vfmt === "wav" }); refreshVoiceInfo().then(drawVoiceCard); }));
+  const ms = $("#vMicSend", box); if (ms) ms.onchange = () => { voice.micSend = ms.checked; saveVoice(); };
   const on = (id, fn) => { const b = $(id, box); if (b) b.onclick = fn; };
   on("#mynahFind", async () => { const r = await act("mynah-find"); if (r) { voice.info = r; toast("Found Mynah"); } drawVoiceCard(); });
   on("#mynahPick", async () => { const r = await act("mynah-pick"); if (r) voice.info = r; drawVoiceCard(); });
   on("#mynahStart", async () => { await act("mynah-start", {}, "Starting Mynah in the background…"); setTimeout(() => refreshVoiceInfo().then(drawVoiceCard), 3000); });
+  on("#mynahUnload", async () => { await act("mynah-unload", {}, "Freed Mynah's memory"); refreshVoiceInfo().then(drawVoiceCard); });
   on("#mynahUpdate", async () => {
     const j = await act("mynah-update");
     drawVoiceCard();
@@ -1403,38 +1780,368 @@ function drawVoiceCard() {
   });
 }
 
-function drawVoicePicker() {
-  const sel = $("#chatVoice");
-  if (!sel || document.activeElement === sel) return;
+function voiceOptions(cur, emptyLabel) {
   const my = mynahVoices();
   const winOpts = voice.winVoices.map((v) => `<option value="win:${esc(v.name)}">${esc(v.name.replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, ""))}</option>`).join("");
   const mOpts = my.map((n) => `<option value="mynah:${esc(n)}">🐦 ${esc(n)}</option>`).join("");
-  let html = `<option value="">🔇 No voice</option>`;
+  let html = `<option value="">${emptyLabel}</option>`;
   if (mOpts) html += `<optgroup label="Your voices (Mynah)${voice.info && voice.info.running ? "" : " · starts when needed"}">${mOpts}</optgroup>`;
   if (winOpts) html += `<optgroup label="Windows voices">${winOpts}</optgroup>`;
-  if (voice.sel && !html.includes(`value="${esc(voice.sel)}"`)) html += `<option value="${esc(voice.sel)}">${esc(voice.sel.replace(/^\w+:/, ""))} (not available)</option>`;
+  if (cur && !html.includes(`value="${esc(cur)}"`)) html += `<option value="${esc(cur)}">${esc(cur.replace(/^\w+:/, ""))} (not available)</option>`;
+  return html;
+}
+function drawVoicePicker() {
+  const sel = $("#chatVoice");
+  if (!sel || document.activeElement === sel) return;
+  const cur = currentVoice();
+  const html = voiceOptions(cur, "🔇 No voice");
   if (sel.dataset.h !== html) { sel.innerHTML = html; sel.dataset.h = html; }
-  sel.value = voice.sel;
+  sel.value = cur;
+  const group = chat.cur && isGroup();
+  sel.hidden = !!group;   // in group chats each character's voice is set in the bar below
   const auto = $("#chatAutoRead");
-  if (auto) { auto.checked = voice.auto; auto.disabled = !voice.sel; }
+  if (auto) { auto.checked = voice.auto; auto.disabled = !(group ? castOf().some(voiceForChar) : cur); }
   const st = $("#voiceStarting");
   if (st) st.hidden = !voice.starting;
 }
 
-function msgHTML(m, live, key) {
+// ----- characters -----
+chat.chars = [];
+chat.char = localStorage.getItem("chatChar") || "";
+async function loadChars() { chat.chars = (await act("char-list")) || []; drawCharPicker(); }
+function charById(id) { return id ? chat.chars.find((c) => c.id === id) : null; }
+function drawCharPicker() {
+  const sel = $("#chatChar");
+  if (!sel || document.activeElement === sel) return;
+  const cur = (chat.cur ? chat.cur.character : chat.char) || "";
+  sel.innerHTML = `<option value="">🙂 No character</option>` + chat.chars.map((c) => `<option value="${esc(c.id)}">${esc(c.emoji || "🎭")} ${esc(c.name)}</option>`).join("") +
+    `<option value="__new">＋ New character…</option><option value="__edit">✎ Edit characters…</option>`;
+  sel.value = charById(cur) ? cur : "";
+}
+async function pickCharacter(id) {
+  if (id === "__new" || id === "__edit") { drawCharPicker(); return openCharEditor(id === "__new" ? null : (chat.cur && chat.cur.character) || chat.char || (chat.chars[0] && chat.chars[0].id)); }
+  chat.char = id; try { localStorage.setItem("chatChar", id); } catch {}
+  const ch = charById(id);
+  const fresh = !chat.cur || !chat.cur.messages.some((m) => m.role === "user");
+  if (fresh) { chat.cur = null; }
+  if (ch && ch.model && S.models.some((m) => m.name === ch.model)) { chat.model = ch.model; updateChatModels(); }
+  if (fresh) {
+    if (ch && ch.greeting) chat.cur = newChatObj();
+  } else {
+    chat.cur.character = id;
+    if (ch && ch.voice) chat.cur.voice = ch.voice;
+    if (chat.cur.id) act("chat-set", { id: chat.cur.id, character: id, voice: chat.cur.voice || "" });
+    toast(ch ? `${ch.name} will answer from now on` : "Back to the normal assistant");
+  }
+  drawCharPicker(); drawVoicePicker(); drawCast(); drawChat();
+}
+const CHAR_TEMPLATE = `Who you are:
+- (e.g. a cheerful pirate captain who loves bad jokes)
+
+How you talk:
+- (e.g. short sentences, lots of "arr", never more than 3 paragraphs)
+
+Rules you always follow:
+- (e.g. always answer the actual question first)
+- (e.g. ask one follow-up question at the end)
+
+Never:
+- (e.g. never break character, never use bullet points)`;
+function openCharEditor(id) {
+  let cur = id ? JSON.parse(JSON.stringify(charById(id) || {})) : { id: "", name: "", emoji: "🎭", instructions: "", greeting: "", model: "", voice: "", stayInRole: false };
+  const draw = () => {
+    const list = chat.chars.map((c) => `<button class="char-li ${c.id === cur.id ? "on" : ""}" data-cid="${esc(c.id)}">${esc(c.emoji || "🎭")} ${esc(c.name)}</button>`).join("");
+    const models = `<option value="">Whatever's picked in the chat</option>` + (S.models || []).map((m) => `<option value="${esc(m.name)}" ${m.name === cur.model ? "selected" : ""}>${esc(m.title)}${m.thinks ? " 🧠" : ""}</option>`).join("");
+    modal(`<h2>Characters</h2>
+      <div class="char-ed">
+        <div class="char-list">${list}<button class="char-li new" data-cid="">＋ New character</button></div>
+        <div class="char-form">
+          <div class="row" style="gap:8px"><input id="cEmoji" class="char-emoji" maxlength="4" value="${esc(cur.emoji || "🎭")}" title="An emoji for the list"><input id="cName" placeholder="Name, e.g. Captain Jack" value="${esc(cur.name || "")}" style="flex:1"></div>
+          <div class="row" style="margin-top:12px"><b>Instructions it follows</b><span class="spacer"></span><button class="link small" id="cTemplate">Insert a template</button></div>
+          <textarea id="cInstr" rows="11" placeholder="Describe who it is, how it talks, and the rules it must always follow.">${esc(cur.instructions || "")}</textarea>
+          <details class="small muted char-tips"><summary>Tips for instructions that work</summary>
+            <ul><li>Write to the character directly: "You are…", "Always…", "Never…".</li>
+            <li>Be specific: "answer in 3 sentences or less" works better than "be brief".</li>
+            <li>Put the most important rules under "Rules you always follow".</li>
+            <li>Give an example line of how it talks.</li>
+            <li>Smaller models follow fewer rules well. Keep it to the ones that matter most.</li>
+            <li>Uncensored models (🔓 on the Models page) follow role-play instructions most willingly.</li></ul></details>
+          <label class="small muted" style="display:block;margin-top:10px">Opening message (optional: what it says when a new chat starts)</label>
+          <textarea id="cGreet" rows="2" placeholder="e.g. Ahoy! What brings ye aboard?">${esc(cur.greeting || "")}</textarea>
+          <div class="row wrap" style="gap:10px;margin-top:10px">
+            <label class="small muted">Model<br><select id="cModel">${models}</select></label>
+            <label class="small muted">Voice<br><select id="cVoice">${voiceOptions(cur.voice || "", "Chat's own voice")}</select></label>
+          </div>
+          <label class="row small" style="margin-top:10px;gap:8px"><input type="checkbox" id="cStay" ${cur.stayInRole ? "checked" : ""}> Stay in character no matter what (say "out of character" to talk to it normally)</label>
+        </div>
+      </div>
+      <div class="actions">
+        ${cur.id ? `<button class="btn danger" id="cDelete">Delete</button>` : ""}<button class="link small" id="cReset">Restore starter characters</button><span class="spacer"></span>
+        <button class="btn" data-close>Close</button>
+        <button class="btn" id="cSave">Save</button>
+        <button class="btn primary" id="cChat">Save and chat</button>
+      </div>`, (close) => {
+      $("#modalBox").classList.add("wide");
+      $("#cVoice").value = cur.voice || "";
+      const read = () => ({ ...cur, emoji: $("#cEmoji").value.trim() || "🎭", name: $("#cName").value, instructions: $("#cInstr").value, greeting: $("#cGreet").value, model: $("#cModel").value, voice: $("#cVoice").value, stayInRole: $("#cStay").checked });
+      const save = async () => {
+        const saved = await act("char-save", { character: read() });
+        if (!saved) return null;
+        await loadChars(); cur = saved; return saved;
+      };
+      $("#cTemplate").onclick = () => { const t = $("#cInstr"); t.value = (t.value.trim() ? t.value.trim() + "\n\n" : "") + CHAR_TEMPLATE; t.focus(); };
+      $("#cSave").onclick = async () => { if (await save()) { toast("Saved"); draw(); } };
+      $("#cChat").onclick = async () => {
+        const c = await save(); if (!c) return;
+        close(); $("#modalBox").classList.remove("wide");
+        stopReading(); chat.cur = null; localStorage.removeItem("chatOpen");
+        await pickCharacter(c.id);
+        if (page !== "chat") go("chat");
+        $("#chatIn") && $("#chatIn").focus();
+      };
+      const del = $("#cDelete");
+      if (del) del.onclick = async () => {
+        if (!(await confirmBox(`Delete ${cur.name}?`, "Chats with this character keep their messages.", "Delete", true))) return draw();
+        await act("char-delete", { id: cur.id }); await loadChars();
+        if (chat.char === cur.id) { chat.char = ""; localStorage.removeItem("chatChar"); }
+        cur = chat.chars[0] ? JSON.parse(JSON.stringify(chat.chars[0])) : { id: "", name: "", emoji: "🎭" }; draw(); drawCharPicker();
+      };
+      $("#cReset").onclick = async () => { await act("char-reset"); await loadChars(); draw(); };
+      $("#modalBox").querySelectorAll("[data-cid]").forEach((b) => (b.onclick = () => {
+        cur = b.dataset.cid ? JSON.parse(JSON.stringify(charById(b.dataset.cid))) : { id: "", name: "", emoji: "🎭", instructions: "", greeting: "", model: "", voice: "", stayInRole: false };
+        draw();
+      }));
+      $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => $("#modalBox").classList.remove("wide")));
+      if (!cur.id) $("#cName").focus();
+    });
+  };
+  draw();
+}
+
+// ----- group chats: more than one character, each with its own voice -----
+function castOf(c) {
+  c = c || chat.cur;
+  if (!c) return [chat.char || ""];
+  return [c.character || ""].concat((c.cast || []).filter((id) => id !== (c.character || "")));
+}
+function isGroup(c) { return castOf(c).length > 1; }
+function nameOf(id) { const ch = charById(id); return ch ? ch.name : "Assistant"; }
+function emojiOf(id) { const ch = charById(id); return ch ? ch.emoji || "🎭" : "🤖"; }
+// The voice a character speaks with in this chat.
+function voiceForChar(id) {
+  const c = chat.cur;
+  if (c && c.castVoices && c.castVoices[id] !== undefined && c.castVoices[id] !== "") return c.castVoices[id];
+  const ch = charById(id);
+  if (ch && ch.voice) return ch.voice;
+  if (!c || id === (c.character || "")) return currentVoice();
+  return voice.sel;
+}
+function allVoiceIds() {
+  return mynahVoices().map((n) => "mynah:" + n).concat(voice.winVoices.map((v) => "win:" + v.name));
+}
+// A voice nobody else in the chat is using yet.
+function freeVoice(exceptId) {
+  const used = new Set(castOf().filter((id) => id !== exceptId).map(voiceForChar));
+  return allVoiceIds().find((v) => !used.has(v)) || "";
+}
+function saveCast() {
+  if (chat.cur && chat.cur.id) act("chat-set", { id: chat.cur.id, cast: chat.cur.cast || [], castVoices: chat.cur.castVoices || {} });
+}
+function addToCast(id) {
+  if (!chat.cur) chat.cur = newChatObj();
+  const cast = castOf();
+  if (cast.includes(id)) return;
+  chat.cur.cast = (chat.cur.cast || []).concat(id);
+  chat.cur.castVoices = chat.cur.castVoices || {};
+  // Give them their own voice if theirs is already taken (or they have none).
+  const mine = charById(id) && charById(id).voice;
+  const taken = new Set(cast.map(voiceForChar));
+  if (!mine || taken.has(mine)) { const v = freeVoice(id); if (v) chat.cur.castVoices[id] = v; }
+  // Make sure whoever was here first keeps a voice too.
+  const first = cast[0];
+  if (!voiceForChar(first)) { const v = freeVoice(first); if (v) chat.cur.castVoices[first] = v; }
+  const ch = charById(id);
+  if (ch && ch.greeting) chat.cur.messages.push({ role: "assistant", content: ch.greeting, greeting: true, char: id });
+  saveCast();
+  drawCast(); drawChat(); scrollChat(true);
+  toast(`${nameOf(id)} joined the chat${chat.cur.castVoices[id] ? " with the voice " + chat.cur.castVoices[id].replace(/^\w+:/, "") : ""}`);
+}
+function removeFromCast(id) {
+  if (!chat.cur) return;
+  chat.cur.cast = (chat.cur.cast || []).filter((x) => x !== id);
+  if (chat.cur.castVoices) delete chat.cur.castVoices[id];
+  saveCast(); drawCast(); drawChat();
+}
+function castMenu(btn) {
+  const m = $("#castMenu");
+  if (!m.hidden) { m.hidden = true; return; }
+  const cast = castOf();
+  const opts = [["", "🤖 Assistant (no character)"]].concat(chat.chars.map((c) => [c.id, `${c.emoji || "🎭"} ${c.name}`])).filter(([id]) => !cast.includes(id));
+  m.innerHTML = `<div class="small muted" style="padding:6px 10px">Add someone to this chat. Each one answers in turn, with their own voice.</div>` +
+    (opts.length ? opts.map(([id, l]) => `<button data-addc="${esc(id)}">${esc(l)}</button>`).join("") : `<div class="small faint" style="padding:6px 10px">Everyone's already here.</div>`) +
+    `<button data-addc="__new">＋ New character…</button>`;
+  m.hidden = false;
+  m.querySelectorAll("[data-addc]").forEach((b) => (b.onclick = () => {
+    m.hidden = true;
+    if (b.dataset.addc === "__new") return openCharEditor(null);
+    addToCast(b.dataset.addc);
+  }));
+  setTimeout(() => document.addEventListener("click", function off(e) { if (!m.contains(e.target) && e.target !== btn) { m.hidden = true; document.removeEventListener("click", off); } }), 0);
+}
+function drawCast() {
+  const bar = $("#castBar");
+  if (!bar) return;
+  drawVoicePicker();
+  const cast = castOf();
+  if (cast.length < 2) { bar.hidden = true; bar.innerHTML = ""; return; }
+  bar.hidden = false;
+  bar.innerHTML = `<span class="small muted">In this chat:</span>` + cast.map((id, i) => `<span class="cast-chip">${esc(emojiOf(id))} ${esc(nameOf(id))}
+      <select data-castvoice="${esc(id)}" title="${esc(nameOf(id))}'s voice">${voiceOptions(voiceForChar(id), "🔇 No voice")}</select>
+      ${i > 0 ? `<button data-uncast="${esc(id)}" title="Remove from this chat">✕</button>` : ""}</span>`).join("") +
+    `<span class="spacer"></span><button class="btn sm" id="castNext" title="Let the next one talk, without you saying anything">⏭ Next</button>`;
+  bar.querySelectorAll("[data-castvoice]").forEach((s) => {
+    s.value = voiceForChar(s.dataset.castvoice);
+    s.onchange = () => {
+      chat.cur.castVoices = chat.cur.castVoices || {};
+      chat.cur.castVoices[s.dataset.castvoice] = s.value;
+      saveCast();
+      if (s.value.startsWith("mynah:")) voiceReady(s.value).then((ok) => ok && warmVoice(s.value));
+    };
+  });
+  bar.querySelectorAll("[data-uncast]").forEach((b) => (b.onclick = () => removeFromCast(b.dataset.uncast)));
+  const nx = $("#castNext"); if (nx) { nx.disabled = !!chat.streaming; nx.onclick = () => nextTurn(); }
+}
+// Whose turn is it after the last reply?
+function nextSpeaker() {
+  const cast = castOf();
+  const last = [...chat.cur.messages].reverse().find((m) => m.role === "assistant");
+  if (!last) return cast[0];
+  return cast[(cast.indexOf(last.char || "") + 1) % cast.length];
+}
+async function nextTurn() {
+  if (chat.streaming || !chat.cur) return;
+  if (!S || !S.ollama.running) return toast("Start the AI engine first (Health page)", true);
+  await streamReply(nextSpeaker(), { last: true });
+}
+// After you speak: everyone answers, one after another.
+async function runTurns() {
+  const cast = castOf();
+  if (cast.length < 2) return streamReply();
+  for (let i = 0; i < cast.length; i++) {
+    const ok = await streamReply(cast[i], { last: i === cast.length - 1 });
+    if (!ok) break;
+  }
+}
+
+// ----- search, rename, export -----
+let searchTimer = null;
+async function runChatSearch(q) {
+  chat.search = q;
+  if (!q.trim()) { chat.hits = null; drawChatList(); return; }
+  const hits = await act("chat-search", { q });
+  if (chat.search !== q) return;
+  chat.hits = hits || [];
+  drawChatList();
+}
+async function renameChat(id, title) {
+  const name = await promptBox("Rename chat", "", "Name", "Rename", title || "");
+  if (!name) return;
+  const r = await act("chat-rename", { id, title: name });
+  if (!r) return;
+  if (chat.cur && chat.cur.id === id) { chat.cur.title = r.title; $("#chatTitle").textContent = r.title; }
+  await loadChats(); drawChatList();
+}
+async function exportChat(kind) {
+  if (!chat.cur || !chat.cur.id) return toast("Send a message first, so there's something to export.", true);
+  if (kind === "md") {
+    const r = await act("chat-export", { id: chat.cur.id });
+    if (r) modal(`<h2>Exported</h2><p>${esc(r.name)} is in your <b>Documents\\AI Chat Exports</b> folder.</p>
+      <div class="actions"><button class="btn" id="mOpenExp">Open folder</button><button class="btn primary" data-close>OK</button></div>`,
+      () => { $("#mOpenExp").onclick = () => act("open-folder", { which: "chat-exports" }); });
+    return;
+  }
+  // PDF: the print dialog, showing only the conversation. Choose "Save as PDF" as the printer.
+  const old = document.title;
+  document.title = chat.cur.title || "Chat";
+  document.body.classList.add("print-chat");
+  toast('Choose "Save as PDF" as the printer');
+  setTimeout(() => { window.print(); document.body.classList.remove("print-chat"); document.title = old; }, 300);
+}
+function chatMenu(btn) {
+  const m = $("#chatMenu");
+  if (!m.hidden) { m.hidden = true; return; }
+  const has = chat.cur && chat.cur.id;
+  m.innerHTML = `<button data-cm="rename" ${has ? "" : "disabled"}>✎ Rename</button>
+    <button data-cm="md" ${has ? "" : "disabled"}>⬇ Export as Markdown</button>
+    <button data-cm="pdf" ${has ? "" : "disabled"}>🖨 Print or save as PDF</button>
+    <button data-cm="chars">🎭 Edit characters…</button>`;
+  m.hidden = false;
+  m.querySelectorAll("[data-cm]").forEach((b) => (b.onclick = () => {
+    m.hidden = true;
+    const k = b.dataset.cm;
+    if (k === "rename") renameChat(chat.cur.id, chat.cur.title);
+    else if (k === "md" || k === "pdf") exportChat(k);
+    else if (k === "chars") openCharEditor((chat.cur && chat.cur.character) || chat.char || (chat.chars[0] && chat.chars[0].id));
+  }));
+  setTimeout(() => document.addEventListener("click", function off(e) { if (!m.contains(e.target) && e.target !== btn) { m.hidden = true; document.removeEventListener("click", off); } }), 0);
+}
+
+// ----- pictures for models that can see -----
+chat.images = [];
+const IMG_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+function isImage(f) { return (f.type && f.type.startsWith("image/")) || IMG_RE.test(f.name || ""); }
+// Shrink big pictures (max 1280 px, JPEG) so they're quick for the model and small to save.
+function loadImage(file) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onerror = () => rej(new Error("couldn't read the picture"));
+    fr.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1280 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+      res(c.toDataURL("image/jpeg", 0.86));
+    };
+    img.onerror = () => rej(new Error("not a picture"));
+    img.src = fr.result;   // a data: URL (blob: URLs aren't allowed in this window)
+    };
+    fr.readAsDataURL(file);
+  });
+}
+async function attachImages(files) {
+  let n = 0;
+  for (const f of files) {
+    if (chat.images.length >= 8) { toast("Up to 8 pictures per message", true); break; }
+    try { chat.images.push({ name: f.name || "pasted picture", data: await loadImage(f) }); n++; } catch {}
+  }
+  drawAttached();
+  if (n) {
+    const m = S && S.models.find((x) => x.name === chat.model);
+    if (m && !m.vision) toast("Heads up: this model may not see pictures. Models marked 👁 Pictures on the Models page can.");
+  }
+}
+
+function msgHTML(m, live, key, idx, isLast) {
   if (m.role === "user") {
     const chips = (m.files || []).map((f) => `<span class="badge info">📎 ${esc(f)}</span>`).join(" ");
+    const pics = (m.images || []).map((d) => `<img class="msg-img" src="${esc(d)}" alt="picture">`).join("");
     let shown = m.shown;
     if (shown === undefined) shown = m.files && m.files.length ? m.content.replace(/^(File: [^\n]*\n```[\s\S]*?```\n\n)+/, "") : m.content;
-    return `<div class="msg user"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${esc(shown)}</div></div>`;
+    const tools = chat.streaming ? "" : `<div class="msg-tools user-tools"><button class="msg-tool" data-edit="${idx}" title="Change this message and get a new answer">✎ Edit</button></div>`;
+    return `<div class="msg user" data-msgidx="${idx}"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${pics ? `<div class="msg-imgs">${pics}</div>` : ""}${m.spoken ? '<span class="spoken" title="You said this">🎙</span> ' : ""}${esc(shown)}</div>${tools}</div>`;
   }
   const think = thinkHTML(m, live, key || "");
   const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : md(m.content || "");
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
-  const reading = voice.reader && voice.reader.key === key;
-  const tools = !live && !m.error && m.content && m.content.trim() ? `<div class="msg-tools"><button class="msg-tool ${reading ? "on" : ""}" data-read="${esc(key)}">${reading ? "⏹ Stop" : "🔊 Read aloud"}</button><button class="msg-tool" data-saveaudio="${esc(key)}" title="Save this reply as a WAV file in Documents\\AI Chat Audio">💾 Save audio</button></div>` : "";
-  return `<div class="msg assistant">${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}${tools}</div>`;
+  const reading = !!activeReader(key);
+  const regen = isLast && !m.greeting && !chat.streaming ? `<button class="msg-tool" data-regen title="Get a different answer">↻ Regenerate</button>` : "";
+  const tools = !live && (m.content || "").trim() ? `<div class="msg-tools">${m.error ? "" : `<button class="msg-tool ${reading ? "on" : ""}" data-read="${esc(key)}" title="Read aloud. While it reads, click any sentence to jump there (or Alt+click any time).">${reading ? "⏹ Stop" : "🔊 Read aloud"}</button><button class="msg-tool" data-saveaudio="${esc(key)}" title="Save this reply as audio in Documents\\AI Chat Audio">💾 Save audio</button>`}${regen}</div>`
+    : !live && m.error && isLast ? `<div class="msg-tools">${regen}</div>` : "";
+  const who = chat.cur && isGroup() ? `<div class="who">${esc(emojiOf(m.char || ""))} ${esc(nameOf(m.char || ""))}</div>` : "";
+  return `<div class="msg assistant" data-msgidx="${idx}">${who}${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}${tools}</div>`;
 }
 
 function drawChat() {
@@ -1444,13 +2151,15 @@ function drawChat() {
   const msgs = chat.cur ? chat.cur.messages || [] : [];
   if (!msgs.length) {
     const ready = S && S.ollama.running && S.models.length;
-    box.innerHTML = `<div class="chat-empty"><h2>What can I help with?</h2><div>${ready ? "Chatting with your local model. Nothing leaves this computer." : S && !S.ollama.running ? "The AI engine isn't running. Start it from the Health page." : "Download a model on the Models page first."}</div>
+    const ch = charById(chat.char);
+    box.innerHTML = `<div class="chat-empty">${ch ? `<div class="char-big">${esc(ch.emoji || "🎭")}</div><h2>${esc(ch.name)}</h2>` : `<h2>What can I help with?</h2>`}<div>${ready ? "Chatting with your local model. Nothing leaves this computer." : S && !S.ollama.running ? "The AI engine isn't running. Start it from the Health page." : "Download a model on the Models page first."}</div>
       ${ready ? `<div class="suggest">${["Explain what a REST API is, simply", "Write a Python script that renames all photos in a folder by date", "Why is my JavaScript fetch returning a Promise?", "Help me plan a small to-do list web app"].map((t) => `<button data-suggest="${esc(t)}">${esc(t)}</button>`).join("")}</div>` : ""}</div>`;
     return;
   }
   const cid = chat.cur.id || "new";
-  box.innerHTML = msgs.map((m, i) => msgHTML(m, chat.streaming && i === msgs.length - 1, `c-${cid}-${i}`)).join("");
+  box.innerHTML = msgs.map((m, i) => msgHTML(m, chat.streaming && i === msgs.length - 1, `c-${cid}-${i}`, i, i === msgs.length - 1)).join("");
   afterThinkRender(box);
+  applyHighlight();
 }
 
 function scrollChat(force) {
@@ -1458,21 +2167,46 @@ function scrollChat(force) {
   if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
 }
 
-async function sendChat() {
+async function sendChat(spoken) {
   const ta = $("#chatIn");
   const text = ta.value.trim();
-  if (!text || chat.streaming) return;
+  if ((!text && !chat.images.length) || chat.streaming) return;
   if (!S || !S.ollama.running) return toast("Start the AI engine first (Health page)", true);
   if (!S.models.length) return toast("Download a model first (Models page)", true);
+  if (chat.images.length) {
+    const m = S.models.find((x) => x.name === chat.model);
+    if (m && !m.vision) toast("This model may not be able to see pictures. Pick one marked 👁 on the Models page.", true);
+  }
   ta.value = ""; ta.style.height = "auto";
-  if (!chat.cur) chat.cur = { id: "", title: "", model: chat.model, messages: [] };
-  chat.cur.model = chat.model;
+  if (!chat.cur) chat.cur = newChatObj();
   const files = chat.attached.splice(0);
+  const images = chat.images.splice(0).map((i) => i.data);
   drawAttached();
   const content = files.length ? files.map((f) => `File: ${f.path}\n\`\`\`\n${f.text}\n\`\`\``).join("\n\n") + "\n\n" + text : text;
-  chat.cur.messages.push({ role: "user", content, files: files.map((f) => f.path), shown: text });
+  const um = { role: "user", content, files: files.map((f) => f.path), shown: text };
+  if (images.length) um.images = images;
+  if (spoken) um.spoken = true;
+  chat.cur.messages.push(um);
+  await runTurns();
+}
+
+function newChatObj() {
+  const c = { id: "", title: "", model: chat.model, messages: [], character: chat.char || "", voice: "", cast: [], castVoices: {} };
+  const ch = charById(c.character);
+  if (ch && ch.greeting) c.messages.push({ role: "assistant", content: ch.greeting, greeting: true, char: c.character });
+  return c;
+}
+
+// Ask the model for a reply to the chat as it stands. In a group chat, speaker
+// says which character answers. Returns false if it was stopped or failed.
+async function streamReply(speaker, opts) {
+  opts = opts || {};
+  const group = isGroup();
+  if (speaker === undefined) speaker = chat.cur.character || "";
+  chat.cur.model = chat.model;
   const curModel = S.models.find((m) => m.name === chat.model);
   const reply = { role: "assistant", content: "", thinking: "", started: Date.now(), noThink: !(curModel && curModel.thinks) };
+  if (group) reply.char = speaker;
   chat.cur.messages.push(reply);
   const ctrl = new AbortController();
   chat.streaming = ctrl;
@@ -1481,13 +2215,16 @@ async function sendChat() {
   let last = 0;
   const replyKey = `c-${chat.cur.id || "new"}-${chat.cur.messages.length - 1}`;
   let reader = null;
-  if (voice.auto && voice.sel) {
-    stopReading();
-    if (await voiceReady()) reader = newReader(replyKey);
+  const sel = group ? voiceForChar(speaker) : currentVoice();
+  if ((voice.auto || talk.on) && sel) {
+    if (!group) stopReading();
+    if (await voiceReady(sel)) reader = newReader(replyKey, sel, group);
   }
+  drawCast();
   try {
     const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think }) });
+      body: JSON.stringify(Object.assign({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think, character: chat.cur.character || "" },
+        group ? { speaker, cast: castOf() } : {})) });
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await rd.read();
@@ -1512,6 +2249,8 @@ async function sendChat() {
     if (e.name !== "AbortError") reply.error = "Lost connection to the AI engine.";
   }
   if (!reply.content && !reply.error && ctrl.signal.aborted) reply.content = "_(stopped)_";
+  // Models sometimes start with their own name in a group chat: drop it.
+  if (group) reply.content = reply.content.replace(new RegExp("^\\s*\\**" + nameOf(speaker).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\**\\s*:\\s*", "i"), "");
   chat.streaming = null;
   $("#chatSend").textContent = "Send";
   if (reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
@@ -1522,15 +2261,67 @@ async function sendChat() {
   if (!chat.cur.title) {
     const first = chat.cur.messages.find((m) => m.role === "user");
     const t = ((first && (first.shown || first.content)) || "").replace(/\s+/g, " ").trim();
-    chat.cur.title = t.length > 60 ? t.slice(0, 60) + "…" : t || (first && first.files ? first.files.join(", ") : "Chat");
+    chat.cur.title = t.length > 60 ? t.slice(0, 60) + "…" : t || (first && first.files && first.files.length ? first.files.join(", ") : first && first.images ? "Picture" : "Chat");
   }
   const saved = await act("chat-save", { chat: chat.cur });
   if (saved) {
     chat.cur.id = saved.id; chat.cur.title = saved.title; $("#chatTitle").textContent = saved.title;
     try { localStorage.setItem("chatOpen", saved.id); } catch {}
-    if (reader && voice.reader === reader) reader.key = `c-${saved.id}-${chat.cur.messages.length - 1}`;
+    if (reader && !reader.ended) reader.key = `c-${saved.id}-${chat.cur.messages.indexOf(reply)}`;
     await loadChats(); drawChatList(); drawChat();
   }
+  drawCast();
+  const ok = !ctrl.signal.aborted && !reply.error;
+  // Voice chat: listen again once the (last) reply has been read (or straight away if nothing reads it).
+  if (talk.on && !ctrl.signal.aborted && opts.last !== false) {
+    if (reader && !reader.ended) reader.afterEnd = () => talkListen();
+    else talkListen();
+  }
+  return ok;
+}
+
+// ↻ Regenerate: replace the last reply with a new one.
+async function regenerate() {
+  if (chat.streaming || !chat.cur) return;
+  const msgs = chat.cur.messages;
+  stopReading();
+  if (isGroup()) {
+    // Just the last reply, by the same character.
+    const last = msgs[msgs.length - 1];
+    if (!last || last.role !== "assistant" || last.greeting) return;
+    msgs.pop();
+    await streamReply(last.char || "", { last: true });
+    return;
+  }
+  while (msgs.length && msgs[msgs.length - 1].role === "assistant" && !msgs[msgs.length - 1].greeting) msgs.pop();
+  if (!msgs.length || msgs[msgs.length - 1].role !== "user") return;
+  await streamReply();
+}
+
+// ✎ Edit: change one of your messages; everything after it is replaced by a new reply.
+function editMessage(idx) {
+  if (chat.streaming || !chat.cur) return;
+  const m = chat.cur.messages[idx];
+  if (!m || m.role !== "user") return;
+  const el = document.querySelector(`[data-msgidx="${idx}"] .bubble`);
+  if (!el) return;
+  let shown = m.shown;
+  if (shown === undefined) shown = m.files && m.files.length ? m.content.replace(/^(File: [^\n]*\n```[\s\S]*?```\n\n)+/, "") : m.content;
+  el.innerHTML = `<textarea class="edit-msg" rows="3"></textarea><div class="row" style="justify-content:flex-end;margin-top:6px;gap:6px"><button class="btn sm" data-editcancel>Cancel</button><button class="btn primary sm" data-editsave>Send</button></div>`;
+  const ta = el.querySelector("textarea");
+  ta.value = shown; ta.style.height = Math.min(ta.scrollHeight + 4, 320) + "px"; ta.focus();
+  const save = async () => {
+    const t = ta.value.trim();
+    if (!t) return;
+    const filesPart = m.files && m.files.length ? m.content.slice(0, m.content.length - (shown || "").length) : "";
+    chat.cur.messages = chat.cur.messages.slice(0, idx);
+    chat.cur.messages.push({ ...m, content: filesPart + t, shown: t });
+    stopReading();
+    await runTurns();
+  };
+  el.querySelector("[data-editsave]").onclick = save;
+  el.querySelector("[data-editcancel]").onclick = () => drawChat();
+  ta.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); save(); } else if (e.key === "Escape") drawChat(); };
 }
 
 // ----- Code (built-in assistant) -----
@@ -2449,6 +3240,8 @@ async function collectDrop(dt) {
 function looksText(name) { return !/\.(png|jpe?g|gif|webp|ico|bmp|mp[34]|wav|ogg|zip|7z|rar|gz|exe|dll|so|dylib|pdf|docx?|xlsx?|pptx?|psd|bin|dat|iso|ttf|otf|woff2?)$/i.test(name); }
 
 async function attachFiles(items) {
+  const imgs = items.filter((it) => isImage(it.file));
+  if (imgs.length) { await attachImages(imgs.map((it) => it.file)); items = items.filter((it) => !isImage(it.file)); if (!items.length) return; }
   let total = chat.attached.reduce((a, f) => a + f.text.length, 0), skipped = 0;
   for (const it of items) {
     if (!looksText(it.path) || it.file.size > 300000 || total > 400000) { skipped++; continue; }
@@ -2462,8 +3255,10 @@ async function attachFiles(items) {
 function drawAttached() {
   const box = $("#chatFiles");
   if (!box) return;
-  box.innerHTML = chat.attached.map((f, i) => `<span class="badge info">📎 ${esc(f.path)} <button class="link" data-unattach="${i}" style="color:inherit">✕</button></span>`).join("");
+  box.innerHTML = chat.images.map((im, i) => `<span class="img-chip"><img src="${esc(im.data)}" alt=""><button data-unimg="${i}" title="Remove">✕</button></span>`).join("") +
+    chat.attached.map((f, i) => `<span class="badge info">📎 ${esc(f.path)} <button class="link" data-unattach="${i}" style="color:inherit">✕</button></span>`).join("");
   box.querySelectorAll("[data-unattach]").forEach((b) => (b.onclick = () => { chat.attached.splice(+b.dataset.unattach, 1); drawAttached(); }));
+  box.querySelectorAll("[data-unimg]").forEach((b) => (b.onclick = () => { chat.images.splice(+b.dataset.unimg, 1); drawAttached(); }));
 }
 
 async function copyIntoProject(projectId, items) {

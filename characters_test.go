@@ -1,0 +1,78 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCharacterPrompt(t *testing.T) {
+	c := &Character{Name: "Captain Jack", Instructions: "Always say arr.", StayInRole: true}
+	p := c.systemPrompt()
+	for _, want := range []string{"You are Captain Jack.", "Always say arr.", "Stay in character"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt is missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains((&Character{Name: "X"}).systemPrompt(), "Stay in character") {
+		t.Error("stay-in-character line added when not asked for")
+	}
+}
+
+func TestCharacterStore(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	if n := len(a.loadCharacters()); n != len(starterCharacters()) {
+		t.Fatalf("first load should write the starter characters, got %d", n)
+	}
+	c, err := a.saveCharacter(Character{Name: "  Pirate  ", Instructions: "Talk like a pirate."})
+	if err != nil || c.ID == "" || c.Name != "Pirate" || c.Emoji == "" {
+		t.Fatalf("save: %+v %v", c, err)
+	}
+	if got := a.character(c.ID); got == nil || got.Instructions != "Talk like a pirate." {
+		t.Fatalf("lookup failed: %+v", got)
+	}
+	if _, err := a.saveCharacter(Character{Name: "   "}); err == nil {
+		t.Error("a character without a name should be refused")
+	}
+	if err := a.deleteCharacter(c.ID); err != nil || a.character(c.ID) != nil {
+		t.Error("delete failed")
+	}
+}
+
+func TestSearchAndExport(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	c := &Chat{Title: "Cats", Messages: []ChatMessage{{Role: "user", Content: "Tell me about tabby cats"}, {Role: "assistant", Content: "Tabby is a coat pattern."}}}
+	if err := a.saveChat(c); err != nil {
+		t.Fatal(err)
+	}
+	if hits := a.searchChats("tabby pattern"); len(hits) != 1 || hits[0].Snippet == "" {
+		t.Fatalf("search: %+v", hits)
+	}
+	if hits := a.searchChats("dogs"); len(hits) != 0 {
+		t.Fatalf("search should find nothing: %+v", hits)
+	}
+	md := a.chatMarkdown(c)
+	if !strings.Contains(md, "# Cats") || !strings.Contains(md, "**You**") || !strings.Contains(md, "coat pattern") {
+		t.Errorf("markdown export looks wrong:\n%s", md)
+	}
+	if r, err := a.renameChat(c.ID, "  Tabby   cats "); err != nil || r.Title != "Tabby cats" {
+		t.Errorf("rename: %+v %v", r, err)
+	}
+}
+
+func TestGroupHistory(t *testing.T) {
+	a := &App{dataDir: t.TempDir()}
+	jack, _ := a.saveCharacter(Character{Name: "Jack", Instructions: "Pirate."})
+	in := []ChatMessage{
+		{Role: "user", Content: "Hi both"},
+		{Role: "assistant", Char: "", Content: "Hello!"},
+		{Role: "assistant", Char: jack.ID, Content: "Ahoy!"},
+	}
+	h := a.groupHistory(jack.ID, in)
+	if len(h) != 2 || h[0]["role"] != "user" || !strings.Contains(h[0]["content"].(string), "Assistant: Hello!") || h[1]["role"] != "assistant" {
+		t.Fatalf("history from Jack's side is wrong: %+v", h)
+	}
+	p := a.groupPrompt(jack.ID, []string{"", jack.ID})
+	if !strings.Contains(p, "Reply only as Jack") || !strings.Contains(p, "Assistant") {
+		t.Errorf("group prompt: %s", p)
+	}
+}

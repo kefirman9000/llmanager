@@ -31,6 +31,22 @@ type MynahStatus struct {
 	Voices     []string `json:"voices"`
 	Styles     []string `json:"styles"`
 	Background bool     `json:"background"`
+	Loaded     bool     `json:"loaded"`
+	Prefer     string   `json:"prefer"`
+	Features   []string `json:"features"`
+	Warming    string   `json:"warming"`
+}
+
+func (s *MynahStatus) can(f string) bool {
+	if s == nil {
+		return false
+	}
+	for _, x := range s.Features {
+		if x == f {
+			return true
+		}
+	}
+	return false
 }
 
 // VoiceInfo is shown in the Chat page and Settings.
@@ -43,6 +59,9 @@ type VoiceInfo struct {
 	TooOld      bool         `json:"tooOld"`      // folder is older than 1.3 (no voice server)
 	CanStart    bool         `json:"canStart"`    // we can start it in the background
 	FolderVoice []string     `json:"folderVoice"` // voices saved in the folder (even when not running)
+	CanListen   bool         `json:"canListen"`   // Mynah 1.4+: speech to text
+	Place       string       `json:"place"`       // auto | gpu | cpu
+	SaveWAV     bool         `json:"saveWav"`
 }
 
 var mynahHTTP = &http.Client{Timeout: 2 * time.Second}
@@ -161,6 +180,11 @@ func (a *App) voiceInfo() VoiceInfo {
 	v := VoiceInfo{Mynah: mynahStatus(), FolderVoice: []string{}}
 	v.Running = v.Mynah != nil
 	v.Dir = a.mynahDir()
+	cfg := a.cfg.get()
+	v.Place, v.SaveWAV = cfg.MynahPlace, cfg.VoiceSaveWAV
+	if v.Place == "" {
+		v.Place = "auto"
+	}
 	if v.Dir != "" {
 		v.Version = readTrim(filepath.Join(v.Dir, "VERSION"))
 		_, err := os.Stat(mynahPython(v.Dir, true))
@@ -168,6 +192,8 @@ func (a *App) voiceInfo() VoiceInfo {
 		_, err = os.Stat(filepath.Join(v.Dir, "voiceserver.py"))
 		v.TooOld = err != nil
 		v.CanStart = v.Installed && !v.TooOld
+		_, err = os.Stat(filepath.Join(v.Dir, "stt.py"))
+		v.CanListen = err == nil
 		if es, err := os.ReadDir(filepath.Join(v.Dir, "voices")); err == nil {
 			for _, e := range es {
 				if _, err := os.Stat(filepath.Join(v.Dir, "voices", e.Name(), "reference.wav")); err == nil {
@@ -194,7 +220,11 @@ func (a *App) startMynah() error {
 	case v.TooOld:
 		return errors.New("this Mynah is too old to share its voices. Press Update Mynah in Settings → Voice")
 	}
-	c := hiddenCmd(mynahPython(v.Dir, true), "launch.py", "--server", "--idle-exit", "1800")
+	args := []string{"launch.py", "--server", "--idle-exit", "1800"}
+	if a.cfg.get().MynahPlace == "cpu" {
+		args = append(args, "--cpu")
+	}
+	c := hiddenCmd(mynahPython(v.Dir, true), args...)
 	c.Dir = v.Dir
 	if err := c.Start(); err != nil {
 		return fmt.Errorf("couldn't start Mynah: %w", err)
@@ -397,7 +427,9 @@ func (a *App) saveSpeech(h *jobHandle, pieces []string, voiceSel, style string, 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	path := uniquePath(dir, safeFileName(title), ".wav")
+	base := safeFileName(title)
+	wavPath := uniquePath(dir, base, ".wav")
+	path := wavPath
 	switch {
 	case strings.HasPrefix(voiceSel, "mynah:"):
 		if mynahStatus() == nil {
@@ -446,11 +478,13 @@ func (a *App) saveSpeech(h *jobHandle, pieces []string, voiceSel, style string, 
 		if err := os.WriteFile(path, wavFile(all, rate, ch, bits), 0o644); err != nil {
 			return err
 		}
+		path = a.toMP3IfWanted(h, path, dir, base)
 	case strings.HasPrefix(voiceSel, "win:"):
 		h.set(-1, "Speaking with the Windows voice…")
 		if err := windowsSpeechToFile(strings.Join(pieces, " "), strings.TrimPrefix(voiceSel, "win:"), speed, path); err != nil {
 			return err
 		}
+		path = a.toMP3IfWanted(h, path, dir, base)
 	default:
 		return errors.New("pick a voice first (the menu at the top of the chat)")
 	}
@@ -498,4 +532,154 @@ $s.Dispose()`
 		return errors.New("Windows didn't make any sound for that text")
 	}
 	return nil
+}
+
+// mynahPost sends a small JSON request to Mynah and checks the answer.
+func mynahPost(path string, body any) error {
+	b, _ := json.Marshal(body)
+	r, err := mynahRequest("POST", path, b, 30*time.Second)
+	if err != nil {
+		return errors.New("Mynah isn't running")
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		var e struct{ Error string }
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&e)
+		if e.Error == "" {
+			e.Error = r.Status
+		}
+		return errors.New(e.Error)
+	}
+	return nil
+}
+
+// setMynahPlace saves where Mynah should run and tells a running Mynah.
+func (a *App) setMynahPlace(place string) error {
+	if place != "gpu" && place != "cpu" {
+		place = "auto"
+	}
+	if err := a.cfg.update(func(c *Config) { c.MynahPlace = place }); err != nil {
+		return err
+	}
+	if s := mynahStatus(); s.can("device") {
+		dev := map[string]string{"gpu": "cuda", "cpu": "cpu", "auto": "auto"}[place]
+		return mynahPost("/api/device", map[string]string{"device": dev})
+	}
+	return nil
+}
+
+// makeRoomForModel frees Mynah's graphics memory before a big model loads,
+// when "Auto" is chosen and the model plus Mynah wouldn't fit together.
+// Mynah loads again by itself the next time it has to speak.
+func (a *App) makeRoomForModel(model string) {
+	if a.cfg.get().MynahPlace != "" && a.cfg.get().MynahPlace != "auto" {
+		return
+	}
+	st := mynahStatus()
+	if st == nil || !st.Loaded || st.Device != "cuda" || !st.can("unload") {
+		return
+	}
+	vram := a.sysInfo().VRAMGB
+	if vram <= 0 {
+		return
+	}
+	// Already loaded in Ollama? Then it already fits next to Mynah.
+	if run, err := a.ollama.Running(); err == nil {
+		for _, m := range run {
+			if m.Name == model {
+				return
+			}
+		}
+	}
+	var sizeGB float64
+	if ms, err := a.ollama.Models(); err == nil {
+		for _, m := range ms {
+			if m.Name == model || m.Name == model+":latest" {
+				sizeGB = float64(m.Size) / 1e9
+			}
+		}
+	}
+	const mynahGB, headroomGB = 4.5, 1.5
+	if sizeGB > 0 && sizeGB+mynahGB+headroomGB > vram {
+		if mynahPost("/api/unload", map[string]any{}) == nil {
+			a.jobs.log("info", "Freed Mynah's graphics memory so %s fits (it reloads when it next speaks)", model)
+		}
+	}
+}
+
+// handleVoiceListen passes a recording to Mynah and returns the words.
+func (a *App) handleVoiceListen(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 60<<20))
+	if err != nil || len(body) < 44 {
+		w.WriteHeader(400)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "No recording received."})
+		return
+	}
+	st := mynahStatus()
+	if st == nil {
+		w.WriteHeader(503)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Mynah isn't running."})
+		return
+	}
+	if !st.can("listen") {
+		w.WriteHeader(501)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Mynah needs an update to understand speech: Settings → Voice → Update Mynah."})
+		return
+	}
+	req, _ := http.NewRequest("POST", mynahAddr+"/api/listen", bytes.NewReader(body))
+	req.Header.Set("X-Mynah-Client", mynahClient)
+	req.Header.Set("Content-Type", "audio/wav")
+	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	if err != nil {
+		w.WriteHeader(503)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Mynah stopped answering."})
+		return
+	}
+	defer resp.Body.Close()
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+}
+
+// mynahMP3 asks Mynah to turn a WAV into an MP3.
+func mynahMP3(wav []byte) ([]byte, error) {
+	req, _ := http.NewRequest("POST", mynahAddr+"/api/mp3", bytes.NewReader(wav))
+	req.Header.Set("X-Mynah-Client", mynahClient)
+	req.Header.Set("Content-Type", "audio/wav")
+	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("Mynah couldn't make the MP3 (%s)", resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 500<<20))
+}
+
+// toMP3IfWanted converts a saved WAV to MP3 (about 10 times smaller) when
+// Mynah 1.4+ is running and WAV wasn't chosen. Otherwise the WAV stays.
+func (a *App) toMP3IfWanted(h *jobHandle, wavPath, dir, base string) string {
+	if a.cfg.get().VoiceSaveWAV || !mynahStatus().can("mp3") {
+		return wavPath
+	}
+	h.set(-1, "Making the MP3…")
+	wav, err := os.ReadFile(wavPath)
+	if err != nil {
+		return wavPath
+	}
+	mp3, err := mynahMP3(wav)
+	if err != nil || len(mp3) < 100 {
+		return wavPath
+	}
+	mp3Path := uniquePath(dir, base, ".mp3")
+	if os.WriteFile(mp3Path, mp3, 0o644) != nil {
+		return wavPath
+	}
+	_ = os.Remove(wavPath)
+	return mp3Path
 }

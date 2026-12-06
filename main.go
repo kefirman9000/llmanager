@@ -31,7 +31,7 @@ const (
 
 // appVersion is set by the release build from the Git tag
 // (-ldflags "-X main.appVersion=1.5.0").
-var appVersion = "1.6.3"
+var appVersion = "1.7.0"
 
 //go:embed ui
 var uiFS embed.FS

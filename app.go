@@ -197,6 +197,7 @@ type ModelView struct {
 	Default  bool          `json:"default"`
 	Catalog  *CatalogModel `json:"catalog,omitempty"`
 	Thinks   bool          `json:"thinks"` // can show its reasoning
+	Vision   bool          `json:"vision"` // can look at pictures
 	Tools    bool          `json:"tools"`  // can work on files (built-in assistant)
 }
 
@@ -326,7 +327,7 @@ func (a *App) status() Status {
 		if ms, err := a.ollama.Models(); err == nil {
 			for _, m := range ms {
 				v := ModelView{Name: m.Name, Title: m.Name, Size: m.Size, SizeText: humanBytes(m.Size), Params: m.Details.ParameterSize, Default: m.Name == cfg.DefaultModel,
-					Thinks: a.modelCan(m.Name, "thinking"), Tools: a.modelCan(m.Name, "tools")}
+					Thinks: a.modelCan(m.Name, "thinking"), Tools: a.modelCan(m.Name, "tools"), Vision: a.modelCan(m.Name, "vision")}
 				if c := catalogEntry(m.Name); c != nil {
 					cc := *c
 					cc.Fit, cc.FitText = fitFor(cc, s.System.VRAMGB, s.System.RAMGB)
@@ -618,6 +619,86 @@ func (a *App) action(req map[string]any) (any, error) {
 		return c, nil
 	case "chat-delete":
 		return nil, a.deleteChat(str(req, "id"))
+	case "chat-search":
+		return a.searchChats(str(req, "q")), nil
+	case "chat-rename":
+		return a.renameChat(str(req, "id"), str(req, "title"))
+	case "chat-export":
+		p, err := a.exportChat(str(req, "id"))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"path": p, "name": filepath.Base(p)}, nil
+	case "chat-set":
+		// Change a saved chat's voice or character without resending it.
+		c, err := a.getChat(str(req, "id"))
+		if err != nil {
+			return nil, err
+		}
+		if v, ok := req["voice"].(string); ok {
+			c.Voice = v
+		}
+		if v, ok := req["character"].(string); ok {
+			c.Char = v
+		}
+		if v, ok := req["cast"].([]any); ok {
+			c.Cast = c.Cast[:0]
+			for _, x := range v {
+				if id, ok := x.(string); ok && len(c.Cast) < 8 {
+					c.Cast = append(c.Cast, id)
+				}
+			}
+		}
+		if v, ok := req["castVoices"].(map[string]any); ok {
+			c.CastVoices = map[string]string{}
+			for k, x := range v {
+				if s, ok := x.(string); ok {
+					c.CastVoices[k] = s
+				}
+			}
+		}
+		if err := a.saveChat(c); err != nil {
+			return nil, err
+		}
+		return nil, nil
+
+	case "char-list":
+		return a.loadCharacters(), nil
+	case "char-save":
+		var c Character
+		b, _ := json.Marshal(req["character"])
+		if err := json.Unmarshal(b, &c); err != nil {
+			return nil, errors.New("bad character")
+		}
+		return a.saveCharacter(c)
+	case "char-delete":
+		return nil, a.deleteCharacter(str(req, "id"))
+	case "char-reset":
+		// Put the starter characters back (keeps your own ones).
+		cs := a.loadCharacters()
+		have := map[string]bool{}
+		for _, c := range cs {
+			have[c.ID] = true
+		}
+		for _, c := range starterCharacters() {
+			if !have[c.ID] {
+				cs = append(cs, c)
+			}
+		}
+		return cs, a.saveCharacters(cs)
+
+	case "mynah-device":
+		return nil, a.setMynahPlace(str(req, "place"))
+	case "voice-warm":
+		if st := mynahStatus(); st.can("warm") {
+			return nil, mynahPost("/api/warm", map[string]string{"voice": str(req, "voice"), "style": str(req, "style")})
+		}
+		return nil, nil
+	case "voice-save-format":
+		b, _ := req["wav"].(bool)
+		return nil, a.cfg.update(func(c *Config) { c.VoiceSaveWAV = b })
+	case "mynah-unload":
+		return nil, mynahPost("/api/unload", map[string]any{})
 
 	case "launch-here":
 		// Start the assistant in the projects folder without a project.
@@ -731,6 +812,9 @@ func (a *App) action(req map[string]any) (any, error) {
 			path = ollamaModelsDir()
 		} else if str(req, "which") == "data" {
 			path = a.dataDir
+		} else if str(req, "which") == "chat-exports" {
+			path = chatExportDir()
+			_ = os.MkdirAll(path, 0o755)
 		} else if str(req, "which") == "voice-audio" {
 			path = voiceAudioDir()
 			_ = os.MkdirAll(path, 0o755)
