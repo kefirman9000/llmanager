@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -31,7 +32,7 @@ const (
 
 // appVersion is set by the release build from the Git tag
 // (-ldflags "-X main.appVersion=1.5.0").
-var appVersion = "1.8.1"
+var appVersion = "1.8.2"
 
 //go:embed ui
 var uiFS embed.FS
@@ -54,10 +55,20 @@ func main() {
 
 	// Single instance: if we're already running, just show that window.
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
-	// After an update, the old version is still closing: wait for its port.
-	for i := 0; err != nil && *afterUpdate && i < 60; i++ {
+	// After an update, the old version is still closing: wait for its port
+	// (and if it's slow, ask it to quit), so we never end up with the old one.
+	for i := 0; err != nil && *afterUpdate && i < 180; i++ {
+		if i == 40 {
+			if tok, rerr := os.ReadFile(tokenFile); rerr == nil {
+				askToQuit(*port, strings.TrimSpace(string(tok)))
+			}
+		}
 		time.Sleep(500 * time.Millisecond)
 		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	}
+	if err != nil && *afterUpdate {
+		// Still busy after 90 s: start on another port rather than not at all.
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
 	}
 	if err != nil && flag.Arg(0) == "" && !*afterUpdate {
 		// An older version is running? Take over from it instead of showing it.
@@ -141,6 +152,15 @@ func main() {
 				app.showWindow()
 			}
 		}()
+	} else if *afterUpdate {
+		// The window that was open before the update reloads itself; only open
+		// one if nothing reconnects (e.g. the window was closed to the tray).
+		go func() {
+			time.Sleep(9 * time.Second)
+			if time.Since(time.Unix(0, app.pagePing.Load())) > 9*time.Second {
+				app.showWindow()
+			}
+		}()
 	} else if !*background {
 		app.showWindow()
 	}
@@ -155,6 +175,11 @@ func main() {
 	// runTray blocks until the user quits (on platforms without a tray it
 	// waits for app.quit to be closed).
 	runTray(app)
+	// Free the port first, so a new version (after an update) can start straight away.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+	_ = ln.Close()
 	app.shutdown()
 }
 

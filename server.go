@@ -39,9 +39,17 @@ func (a *App) routes(ui fs.FS) http.Handler {
 	api := func(path string, h func(w http.ResponseWriter, r *http.Request)) {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			if !a.authorized(r) {
+				// A window left over from before a restart (e.g. an update) has the old key.
+				// Tell it so: it reloads itself and gets the new version.
+				// (Only windows that then reconnect count as "a window is open": an older
+				// page can't reload itself, so after an update a fresh window is opened.)
+				if r.Header.Get("X-AICM-Token") != "" && sameHost(r, a.port) {
+					w.Header().Set("X-AICM-Reload", "1")
+				}
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
+			a.pagePing.Store(time.Now().UnixNano())
 			h(w, r)
 		})
 	}
@@ -83,6 +91,11 @@ func (a *App) routes(ui fs.FS) http.Handler {
 		writeJSON(w, res)
 	})
 	return mux
+}
+
+func sameHost(r *http.Request, port int) bool {
+	host, p, err := net.SplitHostPort(r.Host)
+	return err == nil && (host == "127.0.0.1" || host == "localhost") && p == strconv.Itoa(port)
 }
 
 // authorized blocks other websites (CSRF) and DNS-rebinding tricks.

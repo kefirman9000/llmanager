@@ -36,6 +36,7 @@ type App struct {
 	lastPing    atomic.Int64
 	pendingOpen atomic.Value
 	pendingPage atomic.Value
+	pagePing    atomic.Int64 // last time a window talked to us (UnixNano)
 	notice      atomic.Value // map[string]string shown once by the UI
 	quit        chan struct{}
 	quitOnce    sync.Once

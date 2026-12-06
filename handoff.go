@@ -117,3 +117,15 @@ func replaceExe(dst, src string) error {
 	}
 	return nil
 }
+
+// askToQuit asks the copy on port to close (used when an update's new version
+// is waiting for the old one).
+func askToQuit(port int, token string) {
+	req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/api/action", port), strings.NewReader(`{"action":"quit"}`))
+	req.Header.Set("X-AICM-Token", token)
+	req.Header.Set("Content-Type", "application/json")
+	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	if resp, err := c.Do(req); err == nil {
+		resp.Body.Close()
+	}
+}

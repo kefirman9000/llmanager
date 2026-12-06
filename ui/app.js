@@ -20,9 +20,19 @@ async function api(path, body) {
     opt.body = JSON.stringify(body);
   }
   const r = await fetch(path, opt);
+  if (r.headers.get("X-AICM-Reload")) reloadForNewApp();
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "Something went wrong");
   return j;
+}
+// The app restarted (after an update, say): load the page again to get the new version.
+function reloadForNewApp() {
+  let last = 0;
+  try { last = +sessionStorage.getItem("reloadedAt") || 0; } catch {}
+  if (Date.now() - last < 8000) return;   // never loop
+  try { sessionStorage.setItem("reloadedAt", String(Date.now())); } catch {}
+  document.body.insertAdjacentHTML("beforeend", '<div class="restart-veil">Loading the new version…</div>');
+  setTimeout(() => location.reload(), 300);
 }
 
 async function act(action, extra = {}, okMsg) {
@@ -115,6 +125,8 @@ async function refresh() {
   clearTimeout(refreshTimer);
   try {
     S = await api("/api/status");
+    if (window.__appVersion && S.app && S.app.version !== window.__appVersion) return reloadForNewApp();
+    if (S.app) window.__appVersion = S.app.version;
     if (S.notice && S.notice.kind === "risky" && !ui.noticeShown) {
       ui.noticeShown = true;
       api("/api/action", { action: "clear-pending", notice: true }).catch(() => {});

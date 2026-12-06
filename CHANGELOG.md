@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.2
+
+- **Fixed: updating didn't seem to restart into the new version.** The window that was open kept showing the old version (and "App not responding"), because the restarted app no longer recognised it. Now an open window reloads itself into the new version within a second or two. If no window comes back (for example it was closed to the tray), the new version opens one.
+- Updates hand over more reliably: the old version frees its spot straight away, and the new one waits longer (asking the old one to close if it's slow) instead of giving up.
+- Note: the very first update from an older version may still leave the old window behind. Just close it; the new version opens its own.
+
 ## 1.8.1
 
 - **Mynah's voice engine is always in Settings → Voice** (it was hidden unless Mynah happened to be running). If Mynah isn't running, your pick is saved in Mynah's settings and it starts with it next time. If your Mynah is too old for Turbo, it says so and points to Update Mynah.
