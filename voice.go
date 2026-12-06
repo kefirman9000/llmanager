@@ -422,7 +422,7 @@ func wavFile(pcm []byte, rate, channels, bits int) []byte {
 
 // saveSpeech makes one WAV of the whole reply and saves it. pieces are the
 // sentences the page already split the reply into (code and markdown removed).
-func (a *App) saveSpeech(h *jobHandle, pieces, voices []string, voiceSel, style string, speed float64, title string) error {
+func (a *App) saveSpeech(h *jobHandle, pieces, voices, styles []string, voiceSel, style string, speed float64, title string) error {
 	// A scene with lines in different voices: Mynah can switch voice for each line.
 	// (Windows voices can't be mixed in one file, so then every line uses the first voice.)
 	allMynah := len(voices) == len(pieces) && len(voices) > 0
@@ -466,7 +466,11 @@ func (a *App) saveSpeech(h *jobHandle, pieces, voices []string, voiceSel, style 
 			if voices != nil {
 				v = voices[i]
 			}
-			body, _ := json.Marshal(map[string]any{"text": p, "voice": strings.TrimPrefix(v, "mynah:"), "style": style, "speed": speed})
+			st := style
+			if i < len(styles) && styles[i] != "" {
+				st = styles[i] // the line's mood
+			}
+			body, _ := json.Marshal(map[string]any{"text": p, "voice": strings.TrimPrefix(v, "mynah:"), "style": st, "speed": speed})
 			r, err := mynahRequest("POST", "/api/speak", body, 3*time.Minute)
 			if err != nil {
 				return errors.New("Mynah stopped answering")

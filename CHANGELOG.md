@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.2
+
+- **Moods in scenes**: characters can say how a line is said, like `[Jack, angry]` or `[Mara, whispering]`. The mood shows next to the name and changes the voice: Mynah switches between Calm, Expressive and Very dramatic for that line; Windows voices change pitch and pace. Saved audio keeps the moods too.
+- **Memory meter**: under the message box, see roughly how much of the model's working memory the chat fills. Past 75% you're offered **📝 Summarize older messages**: the AI writes a short note of the important parts (names, facts, where a story or task stands) and uses it instead of the old messages, which stay on screen. Turn on "Do this automatically" to have it happen by itself. Click the meter, or the summary line in the chat, to read, redo or forget the summary.
+
 ## 1.7.1
 
 - **Group chats work as one scene**: the AI writes everyone's lines in one reply, each line tagged with the speaker's name in [brackets]. The app hides the brackets, shows each line under the character's name, and reads it in that character's voice. One request instead of one per character, so it's faster and the characters really talk to each other. **⏭ Keep talking** lets them carry on without you.

@@ -116,7 +116,7 @@ func chatExportDir() string {
 	return filepath.Join(docs, "AI Chat Exports")
 }
 
-var sceneTagRe = regexp.MustCompile(`(?m)^\s*\[([^\]\n]{1,40})\]\s*:?\s*`)
+var sceneTagRe = regexp.MustCompile(`(?m)^\s*\[([^\]\n]{1,60})\]\s*:?\s*`)
 
 var fileListRe = regexp.MustCompile("^(File: [^\\n]*\\n```[\\s\\S]*?```\\n\\n)+")
 
@@ -156,7 +156,14 @@ func (a *App) chatMarkdown(c *Chat) string {
 			}
 			if m.Scene {
 				// "[Name] line" -> "**Name:** line"
-				b.WriteString(sceneTagRe.ReplaceAllString(strings.TrimSpace(m.Content), "**$1:** ") + "\n\n")
+				b.WriteString(sceneTagRe.ReplaceAllStringFunc(strings.TrimSpace(m.Content), func(tag string) string {
+					inner := sceneTagRe.FindStringSubmatch(tag)[1]
+					name, mood, _ := strings.Cut(inner, ",")
+					if mood = strings.TrimSpace(mood); mood != "" {
+						return "**" + strings.TrimSpace(name) + "** _(" + mood + ")_: "
+					}
+					return "**" + strings.TrimSpace(name) + ":** "
+				}) + "\n\n")
 				break
 			}
 			b.WriteString("**" + name + "**\n\n" + strings.TrimSpace(m.Content) + "\n\n")

@@ -619,6 +619,26 @@ func (a *App) action(req map[string]any) (any, error) {
 		return c, nil
 	case "chat-delete":
 		return nil, a.deleteChat(str(req, "id"))
+	case "chat-summarize":
+		var c Chat
+		b, _ := json.Marshal(req["chat"])
+		if err := json.Unmarshal(b, &c); err != nil {
+			return nil, errors.New("bad chat")
+		}
+		upTo := 0
+		if f, ok := req["upTo"].(float64); ok {
+			upTo = int(f)
+		}
+		if upTo <= c.SummaryUpTo || upTo > len(c.Messages) {
+			return nil, errors.New("nothing new to summarize yet")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		sum, err := a.summarizeChat(ctx, c.Model, c.Summary, c.Messages[c.SummaryUpTo:upTo])
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"summary": sum, "upTo": upTo}, nil
 	case "chat-search":
 		return a.searchChats(str(req, "q")), nil
 	case "chat-rename":
@@ -738,8 +758,15 @@ func (a *App) action(req map[string]any) (any, error) {
 				voices = append(voices, v)
 			}
 		}
+		var styles []string
+		if arr, ok := req["styles"].([]any); ok && len(arr) == len(pieces) {
+			for _, x := range arr {
+				v, _ := x.(string)
+				styles = append(styles, v)
+			}
+		}
 		return a.jobs.start("voice-save", "", "Saving the reply as audio", func(h *jobHandle) error {
-			return a.saveSpeech(h, pieces, voices, sel, style, speed, title)
+			return a.saveSpeech(h, pieces, voices, styles, sel, style, speed, title)
 		}), nil
 
 	case "mynah-find":

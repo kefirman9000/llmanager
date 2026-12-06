@@ -544,3 +544,19 @@ main.chatmode { padding: 0; overflow: hidden; }
 .bubble.scene .who { margin-bottom: 2px; }
 .bubble.scene .line-text > p:first-child { margin-top: 0; }
 .bubble.scene .line-text > p:last-child { margin-bottom: 0; }
+
+/* scene moods */
+.scene-line .mood { font-weight: 500; font-size: 11.5px; color: var(--muted); background: var(--panel-2); border-radius: 999px; padding: 1px 8px; margin-left: 4px; }
+/* memory meter and summaries */
+.composer-foot { max-width: 820px; margin: 6px auto 0; display: flex; align-items: center; gap: 12px; }
+.composer-foot > .small { flex: 1; text-align: center; }
+.mem-meter { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--faint); cursor: pointer; white-space: nowrap; }
+.mem-meter[hidden] { display: none; }
+.mem-bar { width: 60px; height: 5px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.mem-bar i { display: block; height: 100%; background: var(--accent); }
+.mem-meter.warn { color: #b7791f; } .mem-meter.warn .mem-bar i { background: #d69e2e; }
+.mem-meter.bad { color: #e5484d; } .mem-meter.bad .mem-bar i { background: #e5484d; }
+.mem-warn { max-width: 820px; margin: 0 auto 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 13px; padding: 8px 12px; border-radius: 10px; background: rgba(214, 158, 46, .12); border: 1px solid rgba(214, 158, 46, .35); }
+.mem-warn[hidden] { display: none; }
+.mem-warn > span:first-child { flex: 1; min-width: 240px; }
+.sum-divider { text-align: center; font-size: 12.5px; color: var(--muted); margin: 6px 0 22px; padding: 8px; border-top: 1px dashed var(--line); border-bottom: 1px dashed var(--line); }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,15 +35,17 @@ type ChatMessage struct {
 }
 
 type Chat struct {
-	ID         string            `json:"id"`
-	Title      string            `json:"title"`
-	Model      string            `json:"model"`
-	Updated    time.Time         `json:"updated"`
-	Voice      string            `json:"voice,omitempty"`      // voice for reading this chat aloud ("win:…" or "mynah:…")
-	Char       string            `json:"character,omitempty"`  // character id (see characters.go)
-	Cast       []string          `json:"cast,omitempty"`       // more characters in a group chat (ids; "" = the plain assistant)
-	CastVoices map[string]string `json:"castVoices,omitempty"` // each group member's voice in this chat
-	Messages   []ChatMessage     `json:"messages,omitempty"`
+	ID          string            `json:"id"`
+	Title       string            `json:"title"`
+	Model       string            `json:"model"`
+	Updated     time.Time         `json:"updated"`
+	Voice       string            `json:"voice,omitempty"`       // voice for reading this chat aloud ("win:…" or "mynah:…")
+	Char        string            `json:"character,omitempty"`   // character id (see characters.go)
+	Cast        []string          `json:"cast,omitempty"`        // more characters in a group chat (ids; "" = the plain assistant)
+	CastVoices  map[string]string `json:"castVoices,omitempty"`  // each group member's voice in this chat
+	Summary     string            `json:"summary,omitempty"`     // the AI's summary of older messages (when the chat got long)
+	SummaryUpTo int               `json:"summaryUpTo,omitempty"` // messages before this index are covered by Summary
+	Messages    []ChatMessage     `json:"messages,omitempty"`
 }
 
 var chatIDRe = regexp.MustCompile(`^[a-f0-9]{8,32}$`)
@@ -131,6 +134,7 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		Speaker  *string       `json:"speaker"`  // group chats: "__scene__" (one reply with everyone's lines)
 		Cast     []string      `json:"cast"`     // everyone in the group, in order
 		Continue bool          `json:"continue"` // group chats: keep the scene going without a new message
+		Summary  string        `json:"summary"`  // summary of older messages that aren't sent any more
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
 		http.Error(w, "bad request", 400)
@@ -143,6 +147,9 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	group := req.Speaker != nil && len(req.Cast) > 1
 	if group {
 		system = a.scenePrompt(req.Cast)
+	}
+	if sum := strings.TrimSpace(req.Summary); sum != "" {
+		system += "\n\nSummary of the earlier part of this conversation (the older messages themselves are no longer shown to you):\n" + sum
 	}
 	msgs := []map[string]any{{"role": "system", "content": system}}
 	if group {
@@ -515,6 +522,8 @@ func (a *App) scenePrompt(cast []string) string {
 	b.WriteString("- The characters can answer the user, talk to each other, agree or disagree. Not everyone has to speak every time.\n")
 	b.WriteString("- Keep lines natural and fairly short, like real conversation. Usually 2 to 6 lines in total.\n")
 	b.WriteString("- Nothing outside the bracketed lines. Actions can go in *asterisks* inside a line.\n")
+	b.WriteString("- When the feeling matters, add a mood after the name and it changes how the line is spoken: [" + names[0] + ", angry] … " +
+		"Moods: calm, whispering, sad, tired, happy, excited, surprised, curious, sarcastic, nervous, scared, angry, shouting, furious, terrified, crying. Leave it out for ordinary lines.\n")
 	b.WriteString("- Code, if any, goes in fenced code blocks inside the line of whoever writes it.")
 	return b.String()
 }
@@ -554,4 +563,83 @@ func (a *App) sceneHistory(in []ChatMessage) []map[string]any {
 		out = append(out, mm)
 	}
 	return out
+}
+
+// ---------- summarizing long chats ----------
+
+// summarizeChat asks the model for a short summary of msgs (plus any earlier
+// summary), so long chats keep the gist after the model's memory fills up.
+func (a *App) summarizeChat(ctx context.Context, model, previous string, msgs []ChatMessage) (string, error) {
+	if !validModelName(model) {
+		return "", errors.New("pick a model first")
+	}
+	var t strings.Builder
+	if previous != "" {
+		t.WriteString("Earlier summary:\n" + previous + "\n\nWhat was said after that:\n")
+	}
+	for _, m := range msgs {
+		who := "User"
+		if m.Role == "assistant" {
+			who = "Assistant"
+			if m.Char != "" && !m.Scene {
+				who = a.speakerName(m.Char)
+			}
+		}
+		c := fileListRe.ReplaceAllString(m.Content, "(attached files) ")
+		if len(c) > 6000 {
+			c = c[:6000] + " …"
+		}
+		t.WriteString(who + ": " + c + "\n\n")
+	}
+	body := map[string]any{
+		"model":  model,
+		"stream": false,
+		"think":  false,
+		"messages": []map[string]string{
+			{"role": "system", "content": "You write summaries of conversations so they can be continued later. Keep: names and who is who, " +
+				"facts the user shared about themselves, decisions, promises, open questions, where any story, game or task currently stands, " +
+				"and any rules or preferences the user asked for. Write plain notes, under 250 words. No introduction."},
+			{"role": "user", "content": "Summarize this conversation:\n\n" + t.String()},
+		},
+	}
+	if n := a.cfg.get().ContextLength; n > 0 {
+		body["options"] = map[string]any{"num_ctx": n}
+	}
+	post := func() (*http.Response, error) {
+		b, _ := json.Marshal(body)
+		req, _ := newJSONRequest(ctx, a.ollama.base+"/api/chat", b)
+		return a.ollama.hc.Do(req)
+	}
+	resp, err := post()
+	if err != nil {
+		return "", errors.New("the AI engine isn't running")
+	}
+	if resp.StatusCode != 200 {
+		e := apiError(resp)
+		resp.Body.Close()
+		if !strings.Contains(strings.ToLower(e.Error()), "think") {
+			return "", e
+		}
+		delete(body, "think") // models without reasoning reject the flag
+		if resp, err = post(); err != nil {
+			return "", err
+		}
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	var sp thinkSplitter
+	sum, _ := sp.Feed(out.Message.Content)
+	fc, _ := sp.Flush()
+	sum = strings.TrimSpace(sum + fc)
+	if sum == "" {
+		return "", errors.New("the model didn't write a summary. Try again, or with another model")
+	}
+	return sum, nil
 }

@@ -1017,13 +1017,14 @@ async function renderChat(el) {
         <div class="cast-bar" id="castBar" hidden></div>
         <div class="chat-scroll" id="chatScroll"><div class="chat-inner" id="chatMsgs"></div></div>
         <div class="chat-input"><div id="chatFiles" class="row wrap" style="max-width:820px;margin:0 auto 6px;gap:6px"></div>
+          <div class="mem-warn" id="memWarn" hidden></div>
           <div class="talk-state" id="talkState" hidden><span class="talk-label"></span><span class="talk-bar"><i></i></span><button class="link small" id="talkCancel">Cancel</button></div>
           <div class="composer">
           <button class="btn ghost sm" id="chatAttach" title="Attach files or pictures (you can also paste or drop pictures)">📎</button><input type="file" id="chatFileIn" multiple hidden>
           <textarea id="chatIn" rows="1" placeholder="Ask anything, paste code or a picture…  (Enter to send, Shift+Enter for a new line, Esc to stop)"></textarea>
           <button class="btn ghost sm mic" id="chatMic" title="Hold to talk, let go to send. Or click once to talk, and it stops when you do.">🎤</button>
           <button class="btn primary" id="chatSend">Send</button></div>
-          <div class="small faint" style="text-align:center;margin-top:6px">Runs entirely on this computer. To let the AI edit your project files, use Start coding on the Home page.</div></div>
+          <div class="composer-foot"><span class="small faint" title="To let the AI edit your project files, use Start coding on the Home page.">Runs entirely on this computer.</span><span class="mem-meter" id="memMeter" hidden></span></div></div>
       </div></div>`;
     $("#newChat").onclick = () => {
       if (chat.streaming) return;
@@ -1037,6 +1038,25 @@ async function renderChat(el) {
     $("#chatMenuBtn").onclick = (e) => chatMenu(e.currentTarget);
     $("#chatChar").onchange = (e) => pickCharacter(e.target.value);
     $("#chatAddChar").onclick = (e) => castMenu(e.currentTarget);
+    $("#memMeter").onclick = () => {
+      const c = chat.cur; if (!c) return;
+      const pct = Math.round((memUse() / ctxSize()) * 100);
+      modal(`<h2>🧠 The model's memory</h2><p>This chat fills about <b>${pct}%</b> of the model's working memory (${fmtK(ctxSize())} tokens). When it's full, the oldest messages are quietly forgotten.</p>
+        <p>Summarizing keeps the important parts (names, facts, where a story or task stands) in a short note, and frees the room. Your messages stay on screen.</p>
+        <p class="small">A bigger working memory (Settings → Working memory) also helps, but uses more of your graphics card.</p>
+        <div class="actions">${c.summary ? '<button class="btn" id="mMemShow">Show the summary</button>' : ""}<button class="btn primary" id="mMemSum">📝 Summarize older messages</button><button class="btn" data-close>Close</button></div>`, (close) => {
+        $("#mMemSum").onclick = () => { close(); summarizeOlder(); };
+        const sh = $("#mMemShow"); if (sh) sh.onclick = () => { close(); showSummary(); };
+      });
+    };
+    $("#memWarn").addEventListener("click", (e) => {
+      if (e.target.closest("[data-summ]")) summarizeOlder();
+      else if (e.target.closest("[data-memx]")) { chat.cur.memDismissed = chat.cur.messages.length; drawMemory(); }
+    });
+    $("#memWarn").addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-autosum]");
+      if (cb) { localStorage.setItem("autoSum", cb.checked ? "1" : "0"); if (cb.checked) summarizeOlder(); }
+    });
     $("#chatTalk").onclick = () => talkToggle();
     $("#talkCancel").onclick = () => { if (talk.on) talkStop(); else micStop(false); };
     // 🎤: hold to talk (let go to send), or click once and it stops when you do.
@@ -1084,6 +1104,7 @@ async function renderChat(el) {
     };
     $("#chatAutoRead").onchange = (e) => { voice.auto = e.target.checked; if (!voice.auto) stopReading(); saveVoice(); };
     $("#chatMsgs").addEventListener("click", (e) => {
+      if (e.target.closest("[data-showsum]")) { showSummary(); return; }
       const rg = e.target.closest("[data-regen]");
       if (rg) { regenerate(); return; }
       const ed = e.target.closest("[data-edit]");
@@ -1400,7 +1421,7 @@ class Reader {
       pieces = [];
       segs.forEach((g, i) => {
         const lastSeg = i === segs.length - 1;
-        for (const t of speechPieces(speakable(g.text), final || !lastSeg)) pieces.push({ text: t, sel: voiceForName(g.name) || this.sel });
+        for (const t of speechPieces(speakable(g.text), final || !lastSeg)) pieces.push({ text: t, sel: voiceForName(g.name) || this.sel, style: moodStyle(g.mood) });
       });
     } else {
       this.text = speakable(mdText);
@@ -1444,7 +1465,7 @@ class Reader {
       ahead++;
       if (it.p) continue;
       it.p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
-        body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: voice.style, speed: voice.speed }) })
+        body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
         .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); });
       it.p.catch(() => {});
     }
@@ -1461,7 +1482,9 @@ class Reader {
       const u = new SpeechSynthesisUtterance(it.text);
       const v = voice.winVoices.find((x) => x.name === it.sel.slice(4));
       if (v) u.voice = v;
-      u.rate = voice.speed;
+      // Windows voices can't act, but pitch and pace hint at the mood.
+      const tweak = { Calm: [0.92, 0.95], Expressive: [1.05, 1.08], "Very dramatic": [1.1, 1.15] }[it.style] || [1, 1];
+      u.rate = voice.speed * tweak[0]; u.pitch = tweak[1];
       u.onstart = () => highlightPiece(this.key, it.text);
       u.onend = u.onerror = next;
       speechSynthesis.speak(u);
@@ -1484,16 +1507,36 @@ class Reader {
 
 // ----- scenes: one reply with lines like "[Name] text" for several characters -----
 const SCENE = "__scene__";
-// Split a scene reply into {name, text} lines. Also understands "Name: text" for names in the chat.
+// Moods a scene line can carry ("[Jack, angry] …"), and how each one is spoken.
+const MOODS = {
+  Calm: ["calm", "soft", "softly", "quiet", "quietly", "whisper", "whispers", "whispering", "gentle", "gently", "sad", "sadly", "tired", "sleepy", "relaxed", "bored", "serious", "thoughtful", "sighing"],
+  Expressive: ["happy", "cheerful", "excited", "surprised", "curious", "sarcastic", "nervous", "worried", "scared", "angry", "annoyed", "laughing", "playful", "proud", "confused", "teasing", "warm", "amused"],
+  "Very dramatic": ["shouting", "shouts", "yelling", "screaming", "furious", "terrified", "crying", "sobbing", "panicked", "ecstatic", "dramatic", "desperate", "outraged", "triumphant", "hysterical"],
+};
+const MOOD_EMOJI = { angry: "😠", furious: "😡", sad: "😢", crying: "😭", sobbing: "😭", happy: "😊", excited: "🤩", surprised: "😮", scared: "😨", terrified: "😱", whispering: "🤫", whisper: "🤫", calm: "😌", tired: "😴", sarcastic: "😏", curious: "🤔", nervous: "😬", laughing: "😂", shouting: "📢", yelling: "📢" };
+function moodStyle(mood) {
+  const m = String(mood || "").toLowerCase().trim();
+  if (!m) return "";
+  for (const [style, list] of Object.entries(MOODS)) if (list.some((w) => m === w || m.startsWith(w + " ") || m.includes(w))) return style;
+  return "";
+}
+// Split a scene reply into {name, mood, text} lines. Also understands "Name: text" for names in the chat.
 function parseScene(text) {
   const names = castOf().map(nameOf);
   const known = (n) => names.find((x) => x.toLowerCase() === n.trim().toLowerCase());
   const out = [];
   let cur = null;
   for (const raw of String(text || "").split("\n")) {
-    let m = raw.match(/^\s*(?:\*\*)?\[([^\]\n]{1,40})\](?:\*\*)?\s*:?\s*(.*)$/);
+    let m = raw.match(/^\s*(?:\*\*)?\[([^\]\n]{1,60})\](?:\*\*)?\s*:?\s*(.*)$/);
     if (!m) { const k = raw.match(/^\s*\**([^:*\n]{1,40}?)\**\s*:\s+(.*)$/); if (k && known(k[1])) m = k; }
-    if (m) { cur = { name: known(m[1]) || m[1].trim(), text: m[2] }; out.push(cur); continue; }
+    if (m) {
+      // "[Name, mood]" or "[Name (mood)]"
+      const tag = m[1].trim();
+      const mm = tag.match(/^(.+?)\s*(?:,|\(|—|-\s)\s*([^)]*)\)?$/);
+      let name = tag, mood = "";
+      if (mm && (known(mm[1]) || !known(tag))) { name = mm[1].trim(); mood = mm[2].trim().toLowerCase(); }
+      cur = { name: known(name) || name, mood, text: m[2] }; out.push(cur); continue;
+    }
     if (!cur) { if (!raw.trim()) continue; cur = { name: names[0] || "Assistant", text: "" }; out.push(cur); }
     cur.text += (cur.text ? "\n" : "") + raw;
   }
@@ -1506,7 +1549,8 @@ function sceneHTML(m) {
   const segs = parseScene(m.content || "");
   return segs.map((g) => {
     const id = idForName(g.name);
-    return `<div class="scene-line" data-speaker="${esc(g.name)}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)}</div><div class="line-text">${md(g.text)}</div></div>`;
+    const mood = g.mood ? `<span class="mood" title="Said ${esc(g.mood)}${moodStyle(g.mood) ? " (" + moodStyle(g.mood).toLowerCase() + " voice)" : ""}">${MOOD_EMOJI[g.mood] ? MOOD_EMOJI[g.mood] + " " : ""}${esc(g.mood)}</span>` : "";
+    return `<div class="scene-line" data-speaker="${esc(g.name)}" data-mood="${esc(g.mood || "")}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)} ${mood}</div><div class="line-text">${md(g.text)}</div></div>`;
   }).join("");
 }
 
@@ -1584,7 +1628,7 @@ async function readMessage(key, text, startAt) {
   const sel = voiceForKey(key);
   if (!(await voiceReady(sel))) return;
   const b = bubbleFor(key);
-  const pieces = b ? domPieces(b).map((p) => ({ text: p.text, sel: pieceVoice(p.el, sel) })) : speechPieces(speakable(text), true);
+  const pieces = b ? domPieces(b).map((p) => { const line = p.el.closest && p.el.closest(".scene-line"); return { text: p.text, sel: pieceVoice(p.el, sel), style: line ? moodStyle(line.dataset.mood) : "" }; }) : speechPieces(speakable(text), true);
   voice.hl = null;
   const others = [...new Set(pieces.map((p) => p.sel).filter((v) => v && v !== sel))];
   if (others.length) await Promise.all(others.map(voiceReadyOnce));
@@ -1617,15 +1661,15 @@ async function saveReplyAudio(btn, text, key) {
   const sel = key ? voiceForKey(key) : currentVoice();
   if (!sel) return toast("Pick a voice first (the 🔈 menu at the top of the chat)", true);
   const m = key && chat.cur && chat.cur.messages[+String(key).split("-").pop()];
-  let pieces, voicesList = null;
+  let pieces, voicesList = null, stylesList = null;
   if (m && m.scene) {
-    pieces = []; voicesList = [];
-    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) { pieces.push(t); voicesList.push(voiceForName(g.name) || sel); }
+    pieces = []; voicesList = []; stylesList = [];
+    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) { pieces.push(t); voicesList.push(voiceForName(g.name) || sel); stylesList.push(moodStyle(g.mood)); }
   } else pieces = speechPieces(speakable(text), true);
   if (!pieces.length) return toast("There's nothing to say in that reply", true);
   if (jobFor("voice-save")) return toast("Already saving one. Wait for it to finish.", true);
   const title = (chat.cur && chat.cur.title) || "Chat reply";
-  const j = await act("voice-save", { pieces, voices: voicesList, voice: sel, style: voice.style, speed: voice.speed, title });
+  const j = await act("voice-save", { pieces, voices: voicesList, styles: stylesList, voice: sel, style: voice.style, speed: voice.speed, title });
   if (!j) return;
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…';
   const t = setInterval(() => {
@@ -2210,6 +2254,7 @@ function drawChat() {
   $("#chatTitle").textContent = chat.cur && chat.cur.title ? chat.cur.title : "New chat";
   const msgs = chat.cur ? chat.cur.messages || [] : [];
   if (!msgs.length) {
+    drawMemory();
     const ready = S && S.ollama.running && S.models.length;
     const ch = charById(chat.char);
     box.innerHTML = `<div class="chat-empty">${ch ? `<div class="char-big">${esc(ch.emoji || "🎭")}</div><h2>${esc(ch.name)}</h2>` : `<h2>What can I help with?</h2>`}<div>${ready ? "Chatting with your local model. Nothing leaves this computer." : S && !S.ollama.running ? "The AI engine isn't running. Start it from the Health page." : "Download a model on the Models page first."}</div>
@@ -2217,7 +2262,10 @@ function drawChat() {
     return;
   }
   const cid = chat.cur.id || "new";
-  box.innerHTML = msgs.map((m, i) => msgHTML(m, chat.streaming && i === msgs.length - 1, `c-${cid}-${i}`, i, i === msgs.length - 1)).join("");
+  const upTo = chat.cur.summary ? chat.cur.summaryUpTo || 0 : 0;
+  box.innerHTML = msgs.map((m, i) => (i === upTo && upTo ? `<div class="sum-divider">📝 The AI now sees a <button class="link" data-showsum>summary</button> of everything above, instead of the messages themselves.</div>` : "") +
+    msgHTML(m, chat.streaming && i === msgs.length - 1, `c-${cid}-${i}`, i, i === msgs.length - 1)).join("");
+  drawMemory();
   afterThinkRender(box);
   applyHighlight();
 }
@@ -2225,6 +2273,65 @@ function drawChat() {
 function scrollChat(force) {
   const sc = $("#chatScroll");
   if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
+}
+
+// ----- how full the model's memory is, and summaries of older messages -----
+function ctxSize() { return (S && (S.config.contextLength || +S.ollama.contextEnv)) || 4096; }   // Ollama's default is small
+function estTokens(t) { return Math.ceil(String(t || "").length / 3.6); }
+function memUse(c) {
+  c = c || chat.cur;
+  if (!c) return 0;
+  let n = 300;   // the AI's own instructions
+  for (const id of castOf(c)) { const ch = charById(id); if (ch) n += estTokens(ch.instructions); }
+  n += estTokens(c.summary);
+  for (const m of (c.messages || []).slice(c.summaryUpTo || 0)) n += estTokens(m.content) + 8 + (m.images ? m.images.length * 300 : 0);
+  return n;
+}
+const fmtK = (n) => (n >= 1024 ? Math.round(n / 1024) + "K" : String(n));
+function drawMemory() {
+  const box = $("#memMeter"), warn = $("#memWarn");
+  if (!box) return;
+  const c = chat.cur;
+  if (!c || !c.messages.length) { box.hidden = true; if (warn) warn.hidden = true; return; }
+  const used = memUse(), size = ctxSize(), pct = Math.min(100, Math.round((used / size) * 100));
+  box.hidden = false;
+  box.className = "mem-meter " + (pct >= 95 ? "bad" : pct >= 75 ? "warn" : "");
+  box.innerHTML = `<span title="Roughly how much of the model's working memory this chat fills. Past 100%, the oldest messages are quietly forgotten.">🧠 Memory: about ${pct}% of ${fmtK(size)}${c.summary ? " · 📝 summarized" : ""}</span><span class="mem-bar"><i style="width:${pct}%"></i></span>`;
+  const dismissed = c.memDismissed && c.memDismissed >= c.messages.length - 4;
+  if (warn) {
+    const show = pct >= 75 && !dismissed && !chat.streaming && c.messages.length - (c.summaryUpTo || 0) > 6;
+    warn.hidden = !show;
+    if (show) warn.innerHTML = `<span>🧠 This chat fills about ${pct}% of the model's memory. Soon it will start forgetting the oldest messages.</span>
+      <button class="btn primary sm" data-summ>📝 Summarize older messages</button><label class="small muted row" style="gap:4px"><input type="checkbox" data-autosum ${localStorage.getItem("autoSum") === "1" ? "checked" : ""}> Do this automatically</label><button class="link small" data-memx>Not now</button>`;
+  }
+}
+async function summarizeOlder(quiet) {
+  const c = chat.cur;
+  if (!c || chat.summarizing) return false;
+  const keep = 6;                                   // the newest messages stay word for word
+  const upTo = c.messages.length - keep;
+  if (upTo <= (c.summaryUpTo || 0)) { if (!quiet) toast("Nothing older to summarize yet."); return false; }
+  chat.summarizing = true;
+  if (!quiet) toast("Summarizing the older messages…");
+  const w = $("#memWarn"); if (w) w.innerHTML = '<span><span class="spin"></span> Summarizing the older messages…</span>';
+  try {
+    const r = await api("/api/action", { action: "chat-summarize", chat: { ...c, model: chat.model }, upTo });
+    c.summary = r.summary; c.summaryUpTo = r.upTo;
+    await act("chat-save", { chat: c });
+    if (!quiet) toast("Done. The AI now keeps a summary of the older messages.");
+    return true;
+  } catch (e) { toast("Couldn't summarize: " + (e.message || e), true); return false; }
+  finally { chat.summarizing = false; drawChat(); drawMemory(); }
+}
+function showSummary() {
+  const c = chat.cur;
+  if (!c || !c.summary) return;
+  modal(`<h2>📝 Summary of the older messages</h2><p style="white-space:pre-wrap;color:var(--text)">${esc(c.summary)}</p>
+    <p class="small">The AI sees this summary instead of the ${c.summaryUpTo} messages above the line. They're still here for you to read.</p>
+    <div class="actions"><button class="btn" id="mSumRedo">Summarize again (up to now)</button><button class="btn danger" id="mSumClear">Forget the summary</button><button class="btn primary" data-close>OK</button></div>`, (close) => {
+    $("#mSumRedo").onclick = async () => { close(); await summarizeOlder(); };
+    $("#mSumClear").onclick = async () => { c.summary = ""; c.summaryUpTo = 0; await act("chat-save", { chat: c }); close(); drawChat(); drawMemory(); toast("The AI sees all the messages again (as many as fit)."); };
+  });
 }
 
 async function sendChat(spoken) {
@@ -2239,6 +2346,7 @@ async function sendChat(spoken) {
   }
   ta.value = ""; ta.style.height = "auto";
   if (!chat.cur) chat.cur = newChatObj();
+  if (localStorage.getItem("autoSum") === "1" && memUse() / ctxSize() >= 0.85) await summarizeOlder(true);
   const files = chat.attached.splice(0);
   const images = chat.images.splice(0).map((i) => i.data);
   drawAttached();
@@ -2287,7 +2395,7 @@ async function streamReply(speaker, opts) {
   drawCast();
   try {
     const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think, character: chat.cur.character || "" },
+      body: JSON.stringify(Object.assign({ model: chat.model, messages: chat.cur.messages.slice(chat.cur.summaryUpTo || 0, -1), summary: chat.cur.summary || "", think: chat.think, character: chat.cur.character || "" },
         group ? { speaker: SCENE, cast: castOf(), continue: !!opts.cont } : {})) });
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -2378,6 +2486,7 @@ function editMessage(idx) {
     if (!t) return;
     const filesPart = m.files && m.files.length ? m.content.slice(0, m.content.length - (shown || "").length) : "";
     chat.cur.messages = chat.cur.messages.slice(0, idx);
+    if (chat.cur.summary && idx < (chat.cur.summaryUpTo || 0)) { chat.cur.summary = ""; chat.cur.summaryUpTo = 0; toast("The summary covered that message, so it was cleared."); }
     chat.cur.messages.push({ ...m, content: filesPart + t, shown: t });
     stopReading();
     await runTurns();
