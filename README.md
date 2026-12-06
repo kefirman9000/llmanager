@@ -32,6 +32,9 @@ Settings → Updates; it never checks in offline mode). **Update now** downloads
 in and restarts. Your projects, chats and settings are kept, and the previous version is kept as
 `.old` until the next start.
 
+If the app ever doesn't offer an update, double-click **`Update.bat`** (it's in the Windows zip and in this
+repository). It downloads the newest release, checks it, closes the app, swaps it in and starts it again.
+
 ### Publishing a release
 
 1. Change the version in `main.go` (`var appVersion = "1.5.1"`).
