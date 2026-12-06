@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.3
+
+- **No more silent "Starting voice…"**: while Mynah starts, you see what it's doing (for example "Downloading Chatterbox Turbo (first time only, about 2 GB)…") next to the voice menu and in Settings → Voice. Downloads get up to 30 minutes instead of 3.
+- If Mynah's engine can't load, you're told why (with **Open Mynah's log**), and Mynah 1.5.2 falls back to Chatterbox so reading still works.
+
 ## 1.8.2
 
 - **Fixed: updating didn't seem to restart into the new version.** The window that was open kept showing the old version (and "App not responding"), because the restarted app no longer recognised it. Now an open window reloads itself into the new version within a second or two. If no window comes back (for example it was closed to the tray), the new version opens one.

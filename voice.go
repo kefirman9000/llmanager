@@ -45,6 +45,8 @@ type MynahStatus struct {
 	SoundTags []string `json:"soundTags"` // [laugh] [sigh] … (real sounds with Chatterbox Turbo)
 	TagsWork  bool     `json:"tagsWork"`
 	Switching string   `json:"switching"`
+	Stage     string   `json:"stage"` // what Mynah is doing while it starts ("Downloading Chatterbox Turbo…")
+	Error     string   `json:"error"` // why its engine couldn't load
 }
 
 func (s *MynahStatus) can(f string) bool {

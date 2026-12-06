@@ -731,6 +731,17 @@ func (a *App) action(req map[string]any) (any, error) {
 	case "voice-save-format":
 		b, _ := req["wav"].(bool)
 		return nil, a.cfg.update(func(c *Config) { c.VoiceSaveWAV = b })
+	case "mynah-log":
+		d := a.mynahDir()
+		if d == "" {
+			return nil, errors.New("couldn't find Mynah")
+		}
+		for _, n := range []string{"log-server.txt", "log.txt"} {
+			if p := filepath.Join(d, n); fileExistsPlain(p) {
+				return nil, openPath(p)
+			}
+		}
+		return nil, errors.New("Mynah hasn't written a log yet")
 	case "mynah-engine":
 		return a.voiceInfo(), a.setMynahEngine(str(req, "engine"))
 	case "mynah-unload":

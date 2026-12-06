@@ -1575,6 +1575,14 @@ function sceneHTML(m) {
   }).join("");
 }
 
+function mynahFailed(why) {
+  modal(`<h2>Mynah's voice didn't start</h2><p>${esc(why)}</p>
+    <p class="small">Its log has the details. You can also switch the voice engine back to Chatterbox in Settings → Voice, or open Mynah itself to see what's wrong.</p>
+    <div class="actions"><button class="btn" id="mMyLog">Open Mynah's log</button><button class="btn" id="mMySet">Settings → Voice</button><button class="btn primary" data-close>OK</button></div>`, (close) => {
+    $("#mMyLog").onclick = () => act("mynah-log");
+    $("#mMySet").onclick = () => { close(); go("settings"); };
+  });
+}
 // Make sure Mynah is running (starts it in the background if needed).
 let mynahWait = null, mynahFailedAt = 0;
 function ensureMynah(why) {
@@ -1592,13 +1600,24 @@ async function ensureMynahNow(why) {
   if (!i.running) { try { await api("/api/action", { action: "mynah-start" }); } catch (e) { toast(e.message || String(e), true); return false; } }
   voice.starting = true; drawVoicePicker();
   toast("Starting Mynah's voice engine… the first time can take a minute");
-  for (let t = 0; t < 180; t++) {
+  let lastStage = "", gone = 0;
+  // Up to 3 minutes, or 30 while it's downloading something.
+  for (let t = 0; t < 1800; t++) {
     await new Promise((r) => setTimeout(r, 1000));
     i = await refreshVoiceInfo();
-    if (i && i.running && i.mynah.ready) { voice.starting = false; drawVoicePicker(); return true; }
+    const m = i && i.running ? i.mynah : null;
+    if (m && m.ready) {
+      voice.starting = false; drawVoicePicker();
+      if (m.error) toast("Mynah: " + m.error, true);
+      return true;
+    }
+    if (m && m.error && !m.stage) { voice.starting = false; drawVoicePicker(); mynahFailed(m.error); return false; }
+    if (m && m.stage && m.stage !== lastStage) { lastStage = m.stage; toast("Mynah: " + m.stage); }
+    if (!m) { if (++gone > 25) break; } else gone = 0;   // it stopped (crashed) while starting
+    if (t >= 180 && !(m && /download/i.test(m.stage || ""))) break;
   }
   voice.starting = false; drawVoicePicker();
-  toast("Mynah didn't start in time. Try opening Mynah itself to see what's wrong.", true);
+  mynahFailed(gone > 25 ? "Mynah closed while starting." : "Mynah didn't start in time.");
   return false;
 }
 const readyOnce = {};
@@ -1895,13 +1914,16 @@ function drawVoiceCard() {
   else if (!i.installed) state = `<span class="badge warn">Setup not finished</span> <span class="small muted">Start Mynah once with Start Mynah.bat.</span>`;
   else state = `<span class="badge">Not running</span> <span class="small muted">Version ${esc(i.version)}. It starts in the background when needed.</span>`;
   const old = (i.running ? !feats.includes("listen") : i.dir && !i.canListen);
+  const mErr = i.running && i.mynah.error ? `<div class="banner warn"><div class="banner-icon">⚠</div><div class="spacer"><b>Mynah had a problem</b><div class="small">${esc(i.mynah.error)}</div></div><button class="btn sm" data-mylog>Open log</button></div>` : "";
+  const mStage = i.running && i.mynah.stage ? `<div class="setting-text"><span class="spin"></span> ${esc(i.mynah.stage)}</div>` : "";
   const voices = mynahVoices();
   const styles = (i.running && i.mynah.styles) || ["Normal", "Calm", "Expressive", "Very dramatic"];
   const seg = (attr, cur, opts) => `<div class="seg">${opts.map(([v, l]) => `<button data-${attr}="${v}" class="${String(cur) === String(v) ? "on" : ""}">${l}</button>`).join("")}</div>`;
   box.innerHTML = `<h2>Voice</h2>
     <p class="small muted" style="margin-top:-6px">Pick a voice at the top of the Chat page (each chat remembers its own). Press 🔊 Read aloud under a reply, or turn on Auto-read. Hold 🎤 to talk, or turn on 🗣 Voice chat to talk back and forth. 🐦 voices are your own, from <button class="link" data-url="https://github.com/kefirman9000/mynah">Mynah</button>, which also turns your speech into text, all on this PC.</p>
+    ${mErr}
     ${old ? `<div class="banner warn"><div class="banner-icon">⬆</div><div class="spacer"><b>Update Mynah to 1.4</b><div class="small muted">It's needed for talking (🎤), MP3 saving, faster first words and the memory options below.</div></div></div>` : ""}
-    <div class="setting"><div class="setting-body"><div class="setting-title">Mynah</div><div class="setting-text">${state}</div>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Mynah</div><div class="setting-text">${state}</div>${mStage}
       <div class="setting-text mono" style="word-break:break-all">${i.dir ? esc(i.dir) : "Not found in Documents, Downloads or Desktop."}</div>
       ${voices.length ? `<div class="setting-text">Your voices: ${voices.map((v) => `<span class="badge">🐦 ${esc(v)}</span>`).join(" ")}</div>` : i.dir ? `<div class="setting-text">No saved voices yet. Make one in Mynah first.</div>` : ""}</div>
       <div class="row wrap" style="flex:none;justify-content:flex-end;max-width:300px">
@@ -1925,6 +1947,7 @@ function drawVoiceCard() {
   box.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
   box.querySelectorAll("[data-vstyle]").forEach((b) => (b.onclick = () => { voice.style = b.dataset.vstyle; saveVoice(); drawVoiceCard(); }));
   box.querySelectorAll("[data-vspeed]").forEach((b) => (b.onclick = () => { voice.speed = +b.dataset.vspeed; saveVoice(); drawVoiceCard(); }));
+  box.querySelectorAll("[data-mylog]").forEach((b) => (b.onclick = () => act("mynah-log")));
   box.querySelectorAll("[data-veng]").forEach((b) => (b.onclick = async () => {
     const r = await act("mynah-engine", { engine: b.dataset.veng }, voice.info && voice.info.running ? "Switching Mynah to " + b.dataset.veng + "…" : "Mynah will use " + b.dataset.veng);
     if (r) voice.info = r;
@@ -1976,7 +1999,11 @@ function drawVoicePicker() {
   const auto = $("#chatAutoRead");
   if (auto) { auto.checked = voice.auto; auto.disabled = !(group ? castOf().some(voiceForChar) : cur); }
   const st = $("#voiceStarting");
-  if (st) st.hidden = !voice.starting;
+  if (st) {
+    st.hidden = !voice.starting;
+    const stage = voice.info && voice.info.running && voice.info.mynah.stage;
+    st.innerHTML = `<span class="spin"></span> ${esc(stage ? stage.replace(/…$/, "") + "…" : "Starting voice…")}`;
+  }
 }
 
 // ----- characters -----
