@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.0
+
+- **Real laughs, sighs and gasps**: with Mynah's **Chatterbox Turbo** engine, replies can include sounds: [laugh] [chuckle] [sigh] [gasp] [cough] [groan] [sniff] [shush] [clear throat]. Your cloned voice really laughs. The AI is told about them only while Turbo is on; written actions like *laughs* or (sighs) are turned into real sounds too. On screen they show as small chips (😄 laugh). Windows voices and other engines leave them out instead of reading them as words.
+- **Pick Mynah's voice engine** in Settings → Voice: Chatterbox (best for Calm / Expressive / Very dramatic styles), Turbo (faster, with sounds) or Qwen3-TTS (needs its one-time install in Mynah). Needs Mynah 1.5.1.
+- **Sounds** switch in ⚙ Chat options, if you'd rather not have them.
+
 ## 1.7.3
 
 - **Chat stays at the bottom**: while a reply is written, and after it's done, the chat shows the end of the newest message. Scroll up to read something and it stays where you put it; scroll back down and it follows again.

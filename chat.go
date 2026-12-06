@@ -149,7 +149,13 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		system = a.scenePrompt(req.Cast)
 	}
 	opts := a.cfg.get().ChatOpts
-	system += opts.rules(group)
+	var sounds []string
+	if !opts.NoSounds {
+		if ok, tags := soundTagsLive(); ok {
+			sounds = tags
+		}
+	}
+	system += opts.rules(group, sounds)
 	if sum := strings.TrimSpace(req.Summary); sum != "" {
 		system += "\n\nSummary of the earlier part of this conversation (the older messages themselves are no longer shown to you):\n" + sum
 	}

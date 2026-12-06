@@ -130,11 +130,20 @@ type ChatOptions struct {
 	Creativity string `json:"creativity"` // "" (model default) | focused | creative
 	Language   string `json:"language"`   // always reply in this language ("" = whatever the user writes in)
 	Custom     string `json:"custom"`     // the user's own rules for every chat
+	NoSounds   bool   `json:"noSounds"`   // don't let characters laugh, sigh… (only works with Mynah's Chatterbox Turbo)
 }
 
 // rules turns the options into instructions for the model.
-func (o ChatOptions) rules(scene bool) string {
+func (o ChatOptions) rules(scene bool, sounds []string) string {
 	var r []string
+	if len(sounds) > 0 && !o.NoSounds {
+		tags := make([]string, len(sounds))
+		for i, t := range sounds {
+			tags[i] = "[" + t + "]"
+		}
+		r = append(r, "Your replies are read aloud by a voice that can make real sounds. Where it fits naturally, put a sound tag in the text: "+
+			strings.Join(tags, " ")+". For example: \"That's hilarious [laugh] okay, okay.\" Use them sparingly, and only these exact tags.")
+	}
 	switch o.Length {
 	case "short":
 		if scene {

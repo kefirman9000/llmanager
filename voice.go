@@ -35,6 +35,16 @@ type MynahStatus struct {
 	Prefer     string   `json:"prefer"`
 	Features   []string `json:"features"`
 	Warming    string   `json:"warming"`
+	Engine     string   `json:"engine"` // Chatterbox | Chatterbox Turbo | Qwen3-TTS (Mynah 1.5+)
+	Engines    []struct {
+		Name      string `json:"name"`
+		About     string `json:"about"`
+		Installed bool   `json:"installed"`
+		SoundTags bool   `json:"soundTags"`
+	} `json:"engines"`
+	SoundTags []string `json:"soundTags"` // [laugh] [sigh] … (real sounds with Chatterbox Turbo)
+	TagsWork  bool     `json:"tagsWork"`
+	Switching string   `json:"switching"`
 }
 
 func (s *MynahStatus) can(f string) bool {
@@ -701,4 +711,14 @@ func (a *App) toMP3IfWanted(h *jobHandle, wavPath, dir, base string) string {
 	}
 	_ = os.Remove(wavPath)
 	return mp3Path
+}
+
+// soundTagsLive reports whether Mynah is running with an engine that turns
+// tags like [laugh] into real sounds (Chatterbox Turbo), and which tags.
+func soundTagsLive() (bool, []string) {
+	st := mynahStatus()
+	if st == nil || !st.TagsWork || len(st.SoundTags) == 0 {
+		return false, nil
+	}
+	return true, st.SoundTags
 }

@@ -573,3 +573,7 @@ main.chatmode { padding: 0; overflow: hidden; }
 #chatChar { max-width: 138px; }
 #chatVoice { max-width: 125px !important; }
 #chatModel { max-width: 150px; }
+
+/* sound tags ([laugh] …) */
+.snd { display: inline-block; font-size: 11.5px; color: var(--muted); background: var(--panel-2); border-radius: 999px; padding: 0 7px; margin: 0 2px; white-space: nowrap; vertical-align: 1px; }
+.seg button:disabled { opacity: .45; cursor: not-allowed; }

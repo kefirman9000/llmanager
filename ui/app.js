@@ -1303,6 +1303,7 @@ function warmVoice(sel) {
 // Plain words to say: no code, no markdown symbols.
 function speakable(mdText) {
   let t = mdText || "";
+  if (soundsLive()) t = actionsToTags(t);     // *laughs* -> [laugh], so Turbo really laughs
   if (muteActions()) t = stripActions(t);
   const fences = (t.match(/```/g) || []).length;
   if (fences % 2) t = t.slice(0, t.lastIndexOf("```"));         // a code block still streaming in
@@ -1343,7 +1344,7 @@ function bubbleFor(key) {
 // Letters and digits of the visible text (not code), with where each one is.
 function textMap(bubble) {
   const map = []; let norm = "";
-  const w = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("pre, .codeblock-head, button, textarea, .who") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const w = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("pre, .codeblock-head, button, textarea, .who, .snd, .mood") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
   for (let n = w.nextNode(); n; n = w.nextNode()) {
     const t = n.data;
     for (let i = 0; i < t.length; i++) {
@@ -1353,7 +1354,7 @@ function textMap(bubble) {
   }
   return { norm, map };
 }
-const normText = (t) => (t.match(/[\p{L}\p{N}]/gu) || []).join("").toLowerCase();
+const normText = (t) => (String(t).replace(SOUND_RE, " ").match(/[\p{L}\p{N}]/gu) || []).join("").toLowerCase();
 function locate(bubble, text, from) {
   const { norm, map } = textMap(bubble);
   const want = normText(text);
@@ -1397,7 +1398,7 @@ function domPieces(bubble) {
   const out = [];
   for (const el of blocks) {
     if (el.classList.contains("codeblock")) { out.push({ text: "(code shown on screen.)", el }); continue; }
-    const text = el.textContent.replace(/\s+/g, " ").trim();
+    const text = elText(el).replace(/\s+/g, " ").trim();
     if (!text) continue;
     for (const s of (text.match(SENT_RE) || []).map((x) => x.trim()).filter(Boolean)) {
       const last = out[out.length - 1];
@@ -1482,7 +1483,9 @@ class Reader {
     if (!it.sel) return next();
     if (it.sel.startsWith("win:")) {
       if (!window.speechSynthesis) return next();
-      const u = new SpeechSynthesisUtterance(it.text);
+      const plain = stripSoundTags(it.text).trim();
+      if (!plain) return next();
+      const u = new SpeechSynthesisUtterance(plain);
       const v = voice.winVoices.find((x) => x.name === it.sel.slice(4));
       if (v) u.voice = v;
       // Windows voices can't act, but pitch and pace hint at the mood.
@@ -1532,6 +1535,7 @@ function parseScene(text) {
   for (const raw of String(text || "").split("\n")) {
     let m = raw.match(/^\s*(?:\*\*)?\[([^\]\n]{1,60})\](?:\*\*)?\s*:?\s*(.*)$/);
     if (!m) { const k = raw.match(/^\s*\**([^:*\n]{1,40}?)\**\s*:\s+(.*)$/); if (k && known(k[1])) m = k; }
+    if (m && SOUND_TAGS.includes(m[1].trim().toLowerCase()) && !known(m[1])) m = null;   // "[laugh] …" is a sound, not a speaker
     if (m) {
       // "[Name, mood]" or "[Name (mood)]"
       const tag = m[1].trim();
@@ -1553,7 +1557,7 @@ function sceneHTML(m) {
   return segs.map((g) => {
     const id = idForName(g.name);
     const mood = g.mood ? `<span class="mood" title="Said ${esc(g.mood)}${moodStyle(g.mood) ? " (" + moodStyle(g.mood).toLowerCase() + " voice)" : ""}">${MOOD_EMOJI[g.mood] ? MOOD_EMOJI[g.mood] + " " : ""}${esc(g.mood)}</span>` : "";
-    return `<div class="scene-line" data-speaker="${esc(g.name)}" data-mood="${esc(g.mood || "")}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)} ${mood}</div><div class="line-text">${md(hideActions() ? stripActions(g.text) : g.text)}</div></div>`;
+    return `<div class="scene-line" data-speaker="${esc(g.name)}" data-mood="${esc(g.mood || "")}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)} ${mood}</div><div class="line-text">${soundChips(md(shownText(g.text)))}</div></div>`;
   }).join("");
 }
 
@@ -1875,6 +1879,10 @@ function drawVoiceCard() {
         ${i.running && i.mynah.loaded && feats.includes("unload") ? `<button class="btn sm" id="mynahUnload" title="Free Mynah's memory now. It loads again the next time it speaks or listens.">Free memory</button>` : ""}
         <button class="btn sm" id="mynahFind">Find it</button><button class="btn sm" id="mynahPick">Choose…</button>
       </div></div>
+    ${i.running && feats.includes("engine") && i.mynah.engines && i.mynah.engines.length ? `<div class="setting"><div class="setting-body"><div class="setting-title">Mynah's voice engine${i.mynah.switching ? ' <span class="spin"></span>' : ""}</div>
+      <div class="setting-text">${esc((i.mynah.engines.find((e) => e.name === i.mynah.engine) || {}).about || "")}${i.mynah.tagsWork ? " Characters can laugh, sigh and gasp out loud." : " Pick <b>Chatterbox Turbo</b> to hear real laughs, sighs and gasps."}</div></div>
+      <div class="seg">${i.mynah.engines.map((e) => `<button data-veng="${esc(e.name)}" class="${e.name === i.mynah.engine ? "on" : ""}" ${e.installed ? "" : 'disabled title="Install it first: install-qwen.bat in Mynah\'s folder"'}>${esc(e.name.replace("Chatterbox ", ""))}${e.soundTags ? " 😄" : ""}</button>`).join("")}</div></div>`
+      : i.running && !feats.includes("engine") ? `<div class="setting"><div class="setting-body"><div class="setting-title">Laughs and sighs</div><div class="setting-text">Update Mynah to 1.5.1 or newer, then pick its Chatterbox Turbo engine here to hear real laughs, sighs and gasps.</div></div></div>` : ""}
     <div class="setting"><div class="setting-body"><div class="setting-title">Where Mynah runs</div><div class="setting-text">${i.place === "cpu" ? "On the processor: slower to speak, but leaves all the graphics memory for your AI model." : i.place === "gpu" ? "Always on the graphics card: fastest, but uses about 3 to 5 GB next to your AI model." : "On the graphics card, but it steps aside (frees its memory) when a big AI model wouldn't fit next to it, then loads again when it next speaks."}</div></div>
       ${seg("vplace", i.place, [["auto", "Auto"], ["gpu", "Graphics card"], ["cpu", "Processor"]])}</div>
     <div class="setting"><div class="setting-body"><div class="setting-title">Speaking style</div><div class="setting-text">For 🐦 Mynah voices.</div></div>
@@ -1889,6 +1897,11 @@ function drawVoiceCard() {
   box.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
   box.querySelectorAll("[data-vstyle]").forEach((b) => (b.onclick = () => { voice.style = b.dataset.vstyle; saveVoice(); drawVoiceCard(); }));
   box.querySelectorAll("[data-vspeed]").forEach((b) => (b.onclick = () => { voice.speed = +b.dataset.vspeed; saveVoice(); drawVoiceCard(); }));
+  box.querySelectorAll("[data-veng]").forEach((b) => (b.onclick = async () => {
+    await act("mynah-engine", { engine: b.dataset.veng }, "Switching Mynah to " + b.dataset.veng + "…");
+    refreshVoiceInfo().then(drawVoiceCard);
+    setTimeout(() => refreshVoiceInfo().then(drawVoiceCard), 4000);
+  }));
   box.querySelectorAll("[data-vplace]").forEach((b) => (b.onclick = async () => { await act("mynah-device", { place: b.dataset.vplace }); refreshVoiceInfo().then(drawVoiceCard); }));
   box.querySelectorAll("[data-vfmt]").forEach((b) => (b.onclick = async () => { await act("voice-save-format", { wav: b.dataset.vfmt === "wav" }); refreshVoiceInfo().then(drawVoiceCard); }));
   const ms = $("#vMicSend", box); if (ms) ms.onchange = () => { voice.micSend = ms.checked; saveVoice(); };
@@ -2258,7 +2271,7 @@ function msgHTML(m, live, key, idx, isLast) {
     return `<div class="msg user" data-msgidx="${idx}"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${pics ? `<div class="msg-imgs">${pics}</div>` : ""}${m.spoken ? '<span class="spoken" title="You said this">🎙</span> ' : ""}${esc(shown)}</div>${tools}</div>`;
   }
   const think = thinkHTML(m, live, key || "");
-  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : m.scene ? sceneHTML(m) : md(hideActions() ? stripActions(m.content || "") : m.content || "");
+  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : m.scene ? sceneHTML(m) : soundChips(md(shownText(m.content)));
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
   const reading = !!activeReader(key);
@@ -2314,6 +2327,40 @@ function watchChatScroll() {
   if (window.ResizeObserver) new ResizeObserver(() => { if (chat.stick) chatToBottom(); }).observe(inner);
 }
 
+// ----- sounds: [laugh] [sigh] … become real sounds with Mynah's Chatterbox Turbo -----
+const SOUND_TAGS = ["laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"];
+const SOUND_RE = /\[(laugh|chuckle|sigh|gasp|cough|groan|sniff|shush|clear throat)\]/gi;
+const SOUND_ICON = { laugh: "😄", chuckle: "🙂", sigh: "😮‍💨", gasp: "😮", cough: "😷", groan: "😩", sniff: "🤧", shush: "🤫", "clear throat": "🗣" };
+// Written actions Turbo can perform: *laughs*, (sighs), *clears throat* …
+const ACTION_SOUNDS = [
+  ["laugh(?:s|ing|ed)?(?: softly| quietly| loudly| nervously)?", "laugh"], ["chuckl(?:e|es|ing|ed)|giggl(?:e|es|ing|ed)", "chuckle"],
+  ["sigh(?:s|ing|ed)?", "sigh"], ["gasp(?:s|ing|ed)?", "gasp"], ["cough(?:s|ing|ed)?", "cough"], ["groan(?:s|ing|ed)?", "groan"],
+  ["sniff(?:s|les|ling|ed)?", "sniff"], ["shush(?:es|ing|ed)?|shh+", "shush"],
+  ["clears? (?:his |her |their |my )?throat|clearing (?:his |her |their |my )?throat", "clear throat"],
+].map(([p, t]) => [new RegExp("[*(]\\s*(?:" + p + ")\\s*[.!]?\\s*[*)]", "gi"), t]);
+// Is Mynah on an engine that makes real sounds, and are sounds wanted?
+function soundsLive() { const i = voice.info; return !!(i && i.running && i.mynah && i.mynah.tagsWork) && !chatOpts().noSounds; }
+function actionsToTags(t) { for (const [re, tag] of ACTION_SOUNDS) t = t.replace(re, "[" + tag + "]"); return t; }
+function stripSoundTags(t) { return String(t || "").replace(SOUND_RE, " ").replace(/[ \t]{2,}/g, " ").replace(/\s+([.,!?;:])/g, "$1"); }
+// Show tags as little chips (outside code blocks).
+function soundChips(html) {
+  return html.split(/(<pre[\s\S]*?<\/pre>)/).map((part, i) => i % 2 ? part :
+    part.replace(SOUND_RE, (m, t) => `<span class="snd" data-snd="${t.toLowerCase()}" title="A sound (made by Mynah's Chatterbox Turbo voices)">${SOUND_ICON[t.toLowerCase()] || "🔈"} ${t.toLowerCase()}</span>`)).join("");
+}
+// What a reply looks like on screen, given the options (actions hidden, sounds as chips).
+function shownText(t) {
+  t = String(t || "");
+  if (soundsLive()) t = actionsToTags(t);
+  return hideActions() ? stripActions(t) : t;
+}
+// Text of an element with sound chips turned back into [tags] (for reading aloud).
+function elText(el) {
+  if (!el.querySelector || !el.querySelector(".snd")) return el.textContent;
+  const c = el.cloneNode(true);
+  c.querySelectorAll(".snd").forEach((x) => x.replaceWith(document.createTextNode(" [" + x.dataset.snd + "] ")));
+  return c.textContent;
+}
+
 // ----- chat options: how replies are written and read -----
 function chatOpts() { return (S && S.config && S.config.chatOptions) || {}; }
 // *nods*, *smiles warmly*, (laughs) … : actions and stage directions, not spoken words.
@@ -2338,6 +2385,8 @@ function openChatOptions() {
       ${seg("creativity", [["focused", "Focused"], ["", "Normal"], ["creative", "Creative"]])}
       <div><b>Plain text</b><div class="small muted">No headings, lists or bold. Nicer to listen to.</div></div>
       <input type="checkbox" class="switch" id="oPlain" ${o.plain ? "checked" : ""}>
+      <div><b>Sounds</b><div class="small muted">Let replies laugh, sigh, gasp… out loud. Needs Mynah's <b>Chatterbox Turbo</b> engine (Settings → Voice)${soundsLive() || chatOpts().noSounds ? "" : ": not on right now"}.</div></div>
+      <input type="checkbox" class="switch" id="oSounds" ${o.noSounds ? "" : "checked"}>
       <div><b>No emoji</b></div>
       <input type="checkbox" class="switch" id="oEmoji" ${o.noEmoji ? "checked" : ""}>
       <div><b>Always reply in</b><div class="small muted">Leave empty to match your language.</div></div>
@@ -2352,13 +2401,13 @@ function openChatOptions() {
       o[b.dataset.o] = b.dataset.v;
       b.parentElement.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
     }));
-    $("#oReset").onclick = () => { Object.assign(o, { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "" }); close(); saveOpts(o); };
+    $("#oReset").onclick = () => { Object.assign(o, { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "", noSounds: false }); close(); saveOpts(o); };
     const saveOpts = async (v) => {
       const r = await act("chat-options", { options: v });
       if (r) { S.config.chatOptions = r; toast("Chat options saved"); drawChat(); }
     };
     $("#oSave").onclick = async () => {
-      Object.assign(o, { plain: $("#oPlain").checked, noEmoji: $("#oEmoji").checked, language: $("#oLang").value.trim(), custom: $("#oCustom").value });
+      Object.assign(o, { noSounds: !$("#oSounds").checked, plain: $("#oPlain").checked, noEmoji: $("#oEmoji").checked, language: $("#oLang").value.trim(), custom: $("#oCustom").value });
       close(); saveOpts(o);
     };
   });

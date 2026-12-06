@@ -730,6 +730,11 @@ func (a *App) action(req map[string]any) (any, error) {
 	case "voice-save-format":
 		b, _ := req["wav"].(bool)
 		return nil, a.cfg.update(func(c *Config) { c.VoiceSaveWAV = b })
+	case "mynah-engine":
+		if st := mynahStatus(); !st.can("engine") {
+			return nil, errors.New("update Mynah to 1.5.1 or newer to switch its voice engine from here")
+		}
+		return nil, mynahPost("/api/engine", map[string]string{"engine": str(req, "engine")})
 	case "mynah-unload":
 		return nil, mynahPost("/api/unload", map[string]any{})
 
