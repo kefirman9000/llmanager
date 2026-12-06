@@ -1016,7 +1016,7 @@ async function renderChat(el) {
           <button class="btn primary" id="chatSend">Send</button></div>
           <div class="small faint" style="text-align:center;margin-top:6px">Runs entirely on this computer. To let the AI edit your project files, use Start coding on the Home page.</div></div>
       </div></div>`;
-    $("#newChat").onclick = () => { if (chat.streaming) return; stopReading(); chat.cur = null; drawChat(); $("#chatIn").focus(); };
+    $("#newChat").onclick = () => { if (chat.streaming) return; stopReading(); chat.cur = null; localStorage.removeItem("chatOpen"); drawChat(); $("#chatIn").focus(); };
     const ta = $("#chatIn");
     ta.oninput = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
     ta.onkeydown = (e) => {
@@ -1052,6 +1052,12 @@ async function renderChat(el) {
       if (sg) { $("#chatIn").value = sg.dataset.suggest; sendChat(); }
     });
     await loadChats();
+    // Reopen the chat you had open last time (or the newest one), scrolled to the end.
+    if (!chat.cur && chat.list.length) {
+      const saved = localStorage.getItem("chatOpen");
+      const pick = chat.list.find((c) => c.id === saved) || chat.list[0];
+      await openChat(pick.id);
+    }
     refreshVoiceInfo();
     setInterval(() => { if ($("#chatVoice") && !document.hidden && document.querySelector(".chat")?.offsetParent) refreshVoiceInfo(); }, 20000);
   }
@@ -1059,6 +1065,24 @@ async function renderChat(el) {
   drawVoicePicker();
   drawChatList();
   drawChat();
+  scrollChatEnd();
+}
+
+// Open a saved chat and jump to its newest message.
+async function openChat(id) {
+  const c = await act("chat-get", { id });
+  if (!c) { localStorage.removeItem("chatOpen"); return; }
+  chat.cur = c;
+  if (c.model) chat.model = c.model;
+  try { localStorage.setItem("chatOpen", c.id); } catch {}
+  updateChatModels(); drawChatList(); drawChat(); scrollChatEnd();
+}
+
+// Scroll to the bottom once the page has laid out (and again after late layout like code highlighting).
+function scrollChatEnd() {
+  const go = () => { const sc = $("#chatScroll"); if (sc) sc.scrollTop = sc.scrollHeight; };
+  go();
+  requestAnimationFrame(() => { go(); setTimeout(go, 120); });
 }
 
 function drawChatList() {
@@ -1070,14 +1094,12 @@ function drawChatList() {
     if (e.target.closest("[data-del]")) return;
     if (chat.streaming) return;
     stopReading();
-    chat.cur = await act("chat-get", { id: it.dataset.id });
-    if (chat.cur && chat.cur.model) chat.model = chat.cur.model;
-    updateChatModels(); drawChatList(); drawChat();
+    await openChat(it.dataset.id);
   }));
   box.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
     if (!(await confirmBox("Delete this chat?", "This can't be undone.", "Delete", true))) return;
     await act("chat-delete", { id: b.dataset.del });
-    if (chat.cur && chat.cur.id === b.dataset.del) chat.cur = null;
+    if (chat.cur && chat.cur.id === b.dataset.del) { chat.cur = null; localStorage.removeItem("chatOpen"); }
     await loadChats(); drawChatList(); drawChat();
   }));
 }
@@ -1505,6 +1527,7 @@ async function sendChat() {
   const saved = await act("chat-save", { chat: chat.cur });
   if (saved) {
     chat.cur.id = saved.id; chat.cur.title = saved.title; $("#chatTitle").textContent = saved.title;
+    try { localStorage.setItem("chatOpen", saved.id); } catch {}
     if (reader && voice.reader === reader) reader.key = `c-${saved.id}-${chat.cur.messages.length - 1}`;
     await loadChats(); drawChatList(); drawChat();
   }

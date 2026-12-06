@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.3
+
+- **Chat opens where you left off**: the Chat page reopens the chat you had open last (or your newest chat), scrolled to the latest message. Picking a chat from the list, or coming back to the Chat page, also jumps to the end.
+
 ## 1.6.2
 
 - **Update.bat no longer trips antivirus**: it now just starts the app with `--update`, and the app updates itself (download, checksum check, swap, restart) the same way the Update button does.
