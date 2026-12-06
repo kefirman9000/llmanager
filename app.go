@@ -228,6 +228,8 @@ type Status struct {
 	Models      []ModelView       `json:"models"`
 	Catalog     []CatalogModel    `json:"catalog"`
 	Recommended CatalogModel      `json:"recommended"`
+	ChatCatalog []CatalogModel    `json:"chatCatalog"`
+	RecChat     CatalogModel      `json:"recChat"`
 	RecContext  int               `json:"recContext"`
 	Config      Config            `json:"config"`
 	Health      []HealthCheck     `json:"health"`
@@ -305,6 +307,8 @@ func (a *App) status() Status {
 	a.mu.Unlock()
 	s.Catalog = rateCatalog(s.System.VRAMGB, s.System.RAMGB)
 	s.Recommended = recommend(s.System.VRAMGB, s.System.RAMGB)
+	s.ChatCatalog = rateChatCatalog(s.System.VRAMGB, s.System.RAMGB)
+	s.RecChat = recommendChat(s.System.VRAMGB, s.System.RAMGB)
 	s.RecContext = 32768
 	if s.System.VRAMGB >= 20 || (s.System.Unified && s.System.RAMGB >= 32) || (cfg.FastMemory && s.System.VRAMGB >= 12) {
 		s.RecContext = 65536

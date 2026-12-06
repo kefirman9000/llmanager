@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0
+
+- **Chat models**: the Models page now offers models picked for chatting and writing (Qwen 3.8, Gemma 4, Mistral Small 3.2 and more), alongside the coding ones, with a "Best for your PC" pick for each.
+- **Uncensored models**: community versions with refusals removed (Qwen 3.8, Qwen 3.6, Gemma 4, Qwen 3.5 "Rana", Dolphin 3).
+- **Filters**: show Chat or Coding models, Standard or Uncensored, and narrow by "Thinks", "Sees pictures", "Works on files", "Small & quick" or "Runs well here". Your filters are remembered.
+
 ## 1.5.0
 
 - **Updates from GitHub**: the app checks for new versions and updates itself in a few seconds (Settings → Updates). Never in offline mode.

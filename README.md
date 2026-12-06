@@ -21,7 +21,7 @@ double-click it and press **Set everything up for me**. After that the app keeps
 - **Safety guard**: dangerous commands are never run; risky ones always ask. Password and key files are hidden from the assistant. Protected files per project.
 - **Run button**, **Activity log**, **saved sessions**, **Storage** page with cleanup.
 - **Test bench**: run your models through the same coding jobs and get a score table, with each job's files and a "Try it" preview.
-- **Models** rated for your hardware, **Health** checks with one-click fixes, **Fast memory** (flash attention + 8-bit cache), **Offline mode**, tray icon, and OpenCode as an alternative.
+- **Models** for coding and for chat (including uncensored ones), with filters, rated for your hardware, **Health** checks with one-click fixes, **Fast memory** (flash attention + 8-bit cache), **Offline mode**, tray icon, and OpenCode as an alternative.
 
 ## Updates
 

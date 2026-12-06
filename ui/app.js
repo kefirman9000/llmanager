@@ -552,31 +552,18 @@ function renderModels(el) {
     }).join("");
   }
 
-  const have = new Set(S.models.map((m) => m.name));
-  html += `<div class="section"><h2>Recommended for coding</h2><p class="muted small" style="margin-top:-6px">All of these work with the coding assistant. Sizes are approximate.</p>
-    <div class="grid two">${S.catalog.map((c) => {
-      const pulling = jobFor("pull", c.name);
-      const installed = have.has(c.name) || have.has(c.name + ":latest");
-      const isRec = S.sysReady && c.name === S.recommended.name;
-      return `<div class="card cat ${isRec ? "recommended" : ""}">
-        <div class="row"><div class="cat-title">${esc(c.title)}</div><span class="spacer"></span>${isRec ? '<span class="badge star">Best for your PC</span>' : ""}</div>
-        <div class="cat-blurb">${esc(c.blurb)}</div>
-        ${!S.sysReady ? `<div class="small muted">Checking your computer…</div>` : `<div class="row wrap"><span class="badge ${c.fit === "great" ? "ok" : c.fit === "ok" ? "info" : c.fit === "slow" ? "warn" : "bad"}">${esc(fitWord(c.fit))}</span><span class="small muted">${esc(c.fitText)}</span></div>`}
-        ${pulling ? `<div data-pull="${esc(c.name)}"></div>` : `<div class="cat-foot"><span class="small muted">${gb(c.sizeGB)} download</span><span class="spacer"></span>
-          ${installed ? '<span class="badge ok">✓ Downloaded</span>' : `<button class="btn ${isRec ? "primary" : ""} sm" data-pull-btn="${esc(c.name)}" ${S.ollama.running && !S.offline ? "" : "disabled"}>${c.fit === "no" ? "Download anyway" : "Download"}</button>`}</div>`}
-      </div>`;
-    }).join("")}</div></div>`;
-
-  const otherPulls = JOBS.filter((j) => j.kind === "pull" && j.status === "running" && !S.catalog.some((c) => c.name === j.key));
+  html += renderCatalog();
+  const allCat = S.catalog.concat(S.chatCatalog || []);
+  const otherPulls = JOBS.filter((j) => j.kind === "pull" && j.status === "running" && !allCat.some((c) => c.name === j.key && catalogVisible(c)));
   html += `<div class="section card"><h2>Get another model</h2>
-    <p class="muted small" style="margin-top:-6px">Know the name of a model from <button class="link" data-url="https://ollama.com/search?c=tools">the Ollama library</button>? Type it here. It needs "tools" support to work with the coding assistant.</p>
+    <p class="muted small" style="margin-top:-6px">Know the name of a model from <button class="link" data-url="https://ollama.com/search">the Ollama library</button>? Type it here. Any model works in Chat; it needs <button class="link" data-url="https://ollama.com/search?c=tools">"tools" support</button> to work with the coding assistant.</p>
     <div class="row"><input type="text" id="customModel" placeholder="e.g. qwen3.6:27b" style="flex:1"><button class="btn" id="customPull" ${S.ollama.running ? "" : "disabled"}>Download</button></div>
     ${otherPulls.map((j) => `<div style="margin-top:12px"><b class="small">${esc(j.key)}</b><div data-pull="${esc(j.key)}"></div></div>`).join("")}
   </div>`;
   el.innerHTML = html;
   wireCommon(el);
   el.querySelectorAll("[data-pull-btn]").forEach((b) => (b.onclick = () => {
-    const c = S.catalog.find((x) => x.name === b.dataset.pullBtn);
+    const c = allCat.find((x) => x.name === b.dataset.pullBtn);
     if (c && S.diskFree && S.diskFree / 2 ** 30 < c.sizeGB + 2) return toast(`Not enough disk space: this needs about ${gb(c.sizeGB)} and you have ${gb(S.diskFree / 2 ** 30)} free.`, true);
     act("pull", { model: b.dataset.pullBtn });
   }));
@@ -588,10 +575,88 @@ function renderModels(el) {
     if (await confirmBox(`Delete ${m.title}?`, `This frees ${m.sizeText} of disk space. You can download it again later.`, "Delete", true)) act("delete-model", { model: m.name }, "Deleted");
   }));
   el.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
+  el.querySelectorAll("[data-ckind]").forEach((b) => (b.onclick = () => { catF.kind = b.dataset.ckind; saveCatF(); render(true); }));
+  el.querySelectorAll("[data-ccontent]").forEach((b) => (b.onclick = () => { catF.content = b.dataset.ccontent; saveCatF(); render(true); }));
+  el.querySelectorAll("[data-cfeat]").forEach((b) => (b.onclick = () => {
+    const f = b.dataset.cfeat;
+    catF.feats = catF.feats.includes(f) ? catF.feats.filter((x) => x !== f) : catF.feats.concat(f);
+    saveCatF(); render(true);
+  }));
+  el.querySelectorAll("[data-catreset]").forEach((b) => (b.onclick = () => { catF.content = "any"; catF.feats = []; saveCatF(); render(true); }));
   const cp = $("#customPull", el);
   const pullCustom = () => { const v = $("#customModel").value.trim(); if (v) { act("pull", { model: v }); $("#customModel").value = ""; } };
   cp.onclick = pullCustom;
   $("#customModel", el).onkeydown = (e) => { if (e.key === "Enter") pullCustom(); };
+}
+// Model catalog with filters (kind: coding/chat, content: standard/uncensored, features).
+const catF = (() => {
+  try { const v = JSON.parse(localStorage.getItem("catFilters") || "{}"); return { kind: v.kind || "all", content: v.content || "any", feats: Array.isArray(v.feats) ? v.feats : [] }; }
+  catch { return { kind: "all", content: "any", feats: [] }; }
+})();
+function saveCatF() { try { localStorage.setItem("catFilters", JSON.stringify(catF)); } catch {} }
+const CAT_FEATS = [
+  ["thinking", "🧠 Thinks", "Shows its reasoning before answering"],
+  ["vision", "👁 Sees pictures", "You can give it images to look at"],
+  ["tools", "🛠 Works on files", "Can use tools, so it works with the coding assistant"],
+  ["small", "⚡ Small & quick", "Under 10 GB to download"],
+  ["fits", "✓ Runs well here", "Runs well on this computer"],
+];
+const hasTag = (c, t) => (c.tags || []).includes(t);
+function catalogVisible(c) {
+  if (catF.kind !== "all" && c.kind !== catF.kind) return false;
+  if (catF.content === "uncensored" && !hasTag(c, "uncensored")) return false;
+  if (catF.content === "standard" && hasTag(c, "uncensored")) return false;
+  for (const f of catF.feats) {
+    if (f === "small" ? c.sizeGB >= 10 : f === "fits" ? !(S.sysReady && (c.fit === "great" || c.fit === "ok")) : !hasTag(c, f)) return false;
+  }
+  return true;
+}
+function catCard(c, have) {
+  const pulling = jobFor("pull", c.name);
+  const lower = c.name.toLowerCase();
+  const installed = have.has(lower) || have.has(lower + ":latest");
+  const isRec = S.sysReady && ((c.kind === "coding" && c.name === S.recommended.name) || (c.kind === "chat" && S.recChat && c.name === S.recChat.name));
+  const tagBadges = [
+    hasTag(c, "uncensored") ? '<span class="badge warn" title="Refusals removed">🔓 Uncensored</span>' : "",
+    hasTag(c, "thinking") ? '<span class="badge" title="Shows its reasoning">🧠 Thinks</span>' : "",
+    hasTag(c, "vision") ? '<span class="badge" title="Can look at pictures">👁 Pictures</span>' : "",
+    hasTag(c, "tools") ? '<span class="badge" title="Works with the coding assistant">🛠 Files</span>' : "",
+  ].join("");
+  return `<div class="card cat ${isRec ? "recommended" : ""}">
+    <div class="row"><div class="cat-title">${esc(c.title)}</div><span class="spacer"></span>${isRec ? `<span class="badge star nowrap">Best for your PC</span>` : ""}</div>
+    <div class="cat-blurb">${esc(c.blurb)}</div>
+    <div class="row wrap cat-tags">${tagBadges}</div>
+    ${!S.sysReady ? `<div class="small muted">Checking your computer…</div>` : `<div class="row wrap"><span class="badge ${c.fit === "great" ? "ok" : c.fit === "ok" ? "info" : c.fit === "slow" ? "warn" : "bad"}">${esc(fitWord(c.fit))}</span><span class="small muted">${esc(c.fitText)}</span></div>`}
+    ${pulling ? `<div data-pull="${esc(c.name)}"></div>` : `<div class="cat-foot"><span class="small muted">${gb(c.sizeGB)} download</span><span class="spacer"></span>
+      ${installed ? '<span class="badge ok">✓ Downloaded</span>' : `<button class="btn ${isRec ? "primary" : ""} sm" data-pull-btn="${esc(c.name)}" ${S.ollama.running && !S.offline ? "" : "disabled"}>${c.fit === "no" ? "Download anyway" : "Download"}</button>`}</div>`}
+  </div>`;
+}
+function renderCatalog() {
+  const have = new Set(S.models.map((m) => m.name.toLowerCase()));
+  const all = S.catalog.concat(S.chatCatalog || []);
+  const shown = all.filter(catalogVisible);
+  const seg = (attr, cur, opts) => `<div class="seg">${opts.map(([v, l]) => `<button class="${cur === v ? "on" : ""}" data-${attr}="${v}">${l}</button>`).join("")}</div>`;
+  const filtered = catF.content !== "any" || catF.feats.length;
+  let h = `<div class="section"><h2>Get a model</h2>
+    <p class="muted small" style="margin-top:-6px">Coding models work with the coding assistant. Chat models are for the Chat page: talking, writing and questions. Sizes are approximate.</p>
+    <div class="cat-filters">
+      <div class="row wrap">
+        ${seg("ckind", catF.kind, [["all", "All"], ["chat", "💬 Chat"], ["coding", "⌨ Coding"]])}
+        ${seg("ccontent", catF.content, [["any", "Any"], ["standard", "🛡 Standard"], ["uncensored", "🔓 Uncensored"]])}
+      </div>
+      <div class="chips">${CAT_FEATS.map(([v, l, t]) => `<button class="chip ${catF.feats.includes(v) ? "on" : ""}" data-cfeat="${v}" title="${esc(t)}">${l}</button>`).join("")}</div>
+      <div class="small muted">Showing ${shown.length} of ${all.length}${filtered ? ` · <button class="link" data-catreset>Clear filters</button>` : ""}</div>
+    </div>`;
+  if (catF.content === "uncensored") h += `<div class="banner"><div class="banner-icon">🔓</div><div class="spacer"><b>About uncensored models</b><div class="small muted">These have had their refusals removed, so they answer things standard models won't. They can still be wrong, and they can say offensive things. They're community-made, not from the original companies.</div></div></div>`;
+  if (!shown.length) return h + `<div class="card empty">No models match these filters. <button class="link" data-catreset>Clear filters</button></div></div>`;
+  const groups = catF.kind === "all" ? [["chat", "💬 Chat"], ["coding", "⌨ Coding"]] : [[catF.kind, ""]];
+  for (const [k, label] of groups) {
+    const list = shown.filter((c) => c.kind === k).sort((a, b) => (b.fit !== "no") - (a.fit !== "no") || b.tier - a.tier || a.sizeGB - b.sizeGB);
+    if (!list.length) continue;
+    if (label) h += `<h3 class="cat-group">${label}</h3>`;
+    h += `<div class="grid two">${list.map((c) => catCard(c, have)).join("")}</div>`;
+  }
+  return h + `</div>`;
 }
 const fitWord = (f) => ({ great: "Runs great", ok: "Runs well", slow: "Slow here", no: "Too big" }[f] || f);
 

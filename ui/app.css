@@ -183,6 +183,11 @@ label.field span.hint { font-weight: 400; color: var(--muted); }
 .cat-title { font-weight: 650; font-size: 15px; }
 .cat-blurb { color: var(--muted); font-size: 13px; flex: 1; }
 .cat-foot { display: flex; align-items: center; gap: 8px; }
+.cat-tags { gap: 5px; }
+.badge.nowrap { white-space: nowrap; flex: none; }
+.cat-tags:empty { display: none; }
+.cat-filters { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.cat-group { margin: 18px 0 10px; font-size: 14px; }
 .test-out { margin-top: 10px; padding: 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); font-size: 13px; }
 .test-out pre { margin: 8px 0 0; white-space: pre-wrap; max-height: 180px; overflow: auto; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
 
