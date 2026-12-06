@@ -464,3 +464,10 @@ main.chatmode { padding: 0; overflow: hidden; }
 .bt-row pre { white-space: pre-wrap; max-height: 220px; overflow: auto; font-size: 12px; margin: 6px 0 0; }
 .bt-row.error { color: var(--bad); } .bt-row.info { color: var(--muted); text-align: center; }
 @media (max-width: 900px) { .bench-cols { grid-template-columns: 1fr; } }
+
+/* read aloud */
+.msg-tools { display: flex; gap: 6px; margin-top: 4px; }
+.msg-tool { border: 1px solid transparent; background: none; color: var(--muted); font-size: 12px; padding: 3px 8px; border-radius: 8px; cursor: pointer; }
+.msg-tool:hover { background: var(--panel-2); border-color: var(--line); }
+.msg-tool.on { color: var(--accent); background: var(--accent-soft); }
+#chatVoice { max-width: 190px; }

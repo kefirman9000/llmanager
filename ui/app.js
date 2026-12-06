@@ -728,6 +728,7 @@ function renderSettings(el) {
       <div class="setting"><div class="setting-body"><div class="setting-title">New projects folder</div><div class="setting-text mono" style="word-break:break-all">${esc(c.projectsRoot)}</div></div>
         <button class="btn sm" id="pickRoot">Change…</button></div>
     </div>
+    <div class="section card" id="voiceCard"><h2>Voice (read chats aloud)</h2><div class="small muted">Checking…</div></div>
     <div class="section card"><h2>Internet use</h2>
       <div class="setting"><div class="setting-body"><div class="setting-title">Offline mode</div>
         <div class="setting-text">Nothing goes online: no model downloads, no update checks, and Ollama's cloud models and web search are switched off. Ollama's tray app (which downloads updates in the background) is closed and kept from starting at sign-in. Chat and the built-in assistant keep working. Note: commands the assistant runs for you (like installing packages) could still use the internet, and you approve each one.</div></div>
@@ -759,6 +760,8 @@ function renderSettings(el) {
     <p class="small faint" style="margin-top:20px">${esc("Local AI Coding Manager v" + S.app.version)} · Runs OpenCode with Ollama. Nothing you type leaves your computer unless you choose a cloud model.</p>`;
   el.innerHTML = html;
   wireCommon(el);
+  drawVoiceCard();
+  refreshVoiceInfo().then(drawVoiceCard);
   el.querySelectorAll("[data-set]").forEach((i) => (i.onchange = () => act("settings", { [i.dataset.set]: i.checked }, "Saved")));
   const em = $("#expMenu", el); if (em) em.onchange = () => act("explorer-menu", { on: em.checked }, em.checked ? "Added to the right-click menu" : "Removed from the right-click menu");
   $("#offSet", el).onchange = (e) => setOffline(e.target.checked);
@@ -998,6 +1001,9 @@ async function renderChat(el) {
       <div class="chat-main">
         <div class="chat-top"><b id="chatTitle">New chat</b><span class="spacer"></span>
           <label class="row small muted" title="Let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠 Think</label>
+          <span class="small muted" id="voiceStarting" hidden><span class="spin"></span> Starting voice…</span>
+          <label class="row small muted" title="Read each new reply aloud as it's written"><input type="checkbox" id="chatAutoRead"> 🔊 Auto-read</label>
+          <select id="chatVoice" title="Voice for reading replies aloud. 🐦 voices are your own, from Mynah"></select>
           <select id="chatModel"></select></div>
         <div class="chat-scroll" id="chatScroll"><div class="chat-inner" id="chatMsgs"></div></div>
         <div class="chat-input"><div id="chatFiles" class="row wrap" style="max-width:820px;margin:0 auto 6px;gap:6px"></div><div class="composer">
@@ -1006,7 +1012,7 @@ async function renderChat(el) {
           <button class="btn primary" id="chatSend">Send</button></div>
           <div class="small faint" style="text-align:center;margin-top:6px">Runs entirely on this computer. To let the AI edit your project files, use Start coding on the Home page.</div></div>
       </div></div>`;
-    $("#newChat").onclick = () => { if (chat.streaming) return; chat.cur = null; drawChat(); $("#chatIn").focus(); };
+    $("#newChat").onclick = () => { if (chat.streaming) return; stopReading(); chat.cur = null; drawChat(); $("#chatIn").focus(); };
     const ta = $("#chatIn");
     ta.oninput = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
     ta.onkeydown = (e) => {
@@ -1019,15 +1025,34 @@ async function renderChat(el) {
     $("#chatFileIn").onchange = async (e) => { await attachFiles([...e.target.files].map((f) => ({ file: f, path: f.name }))); e.target.value = ""; };
     $("#chatThink").checked = chat.think;
     $("#chatThink").onchange = (e) => { chat.think = e.target.checked; localStorage.setItem("chatThink", chat.think ? "1" : "0"); };
+    $("#chatVoice").onchange = (e) => { stopReading(); voice.sel = e.target.value; if (!voice.sel) voice.auto = false; saveVoice(); drawVoicePicker(); if (voice.sel.startsWith("mynah:")) voiceReady(); };
+    $("#chatAutoRead").onchange = (e) => { voice.auto = e.target.checked; if (!voice.auto) stopReading(); saveVoice(); };
     $("#chatMsgs").addEventListener("click", (e) => {
+      const sb = e.target.closest("[data-saveaudio]");
+      if (sb) {
+        const idx = +sb.dataset.saveaudio.split("-").pop();
+        const m = chat.cur && chat.cur.messages[idx];
+        if (m) saveReplyAudio(sb, m.content);
+        return;
+      }
+      const rb = e.target.closest("[data-read]");
+      if (rb) {
+        const idx = +rb.dataset.read.split("-").pop();
+        const m = chat.cur && chat.cur.messages[idx];
+        if (m) readMessage(rb.dataset.read, m.content);
+        return;
+      }
       const b = e.target.closest("[data-copy]");
       if (b) { navigator.clipboard.writeText(b.closest(".codeblock").querySelector("pre").textContent); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); }
       const sg = e.target.closest("[data-suggest]");
       if (sg) { $("#chatIn").value = sg.dataset.suggest; sendChat(); }
     });
     await loadChats();
+    refreshVoiceInfo();
+    setInterval(() => { if ($("#chatVoice") && !document.hidden && document.querySelector(".chat")?.offsetParent) refreshVoiceInfo(); }, 20000);
   }
   updateChatModels();
+  drawVoicePicker();
   drawChatList();
   drawChat();
 }
@@ -1040,6 +1065,7 @@ function drawChatList() {
   box.querySelectorAll(".chat-item").forEach((it) => (it.onclick = async (e) => {
     if (e.target.closest("[data-del]")) return;
     if (chat.streaming) return;
+    stopReading();
     chat.cur = await act("chat-get", { id: it.dataset.id });
     if (chat.cur && chat.cur.model) chat.model = chat.cur.model;
     updateChatModels(); drawChatList(); drawChat();
@@ -1116,6 +1142,259 @@ document.addEventListener("click", async (e) => {
   if (pv) pv.hidden = open;
 });
 
+// ----- Read aloud: Windows voices, or your own cloned voices from Mynah -----
+const voice = {
+  sel: localStorage.getItem("voiceSel") || "",          // "" (off) | "win:<name>" | "mynah:<name>"
+  auto: localStorage.getItem("voiceAuto") === "1",       // read new replies as they arrive
+  style: localStorage.getItem("voiceStyle") || "Normal", // Mynah speaking style
+  speed: +(localStorage.getItem("voiceSpeed") || 1),
+  info: null, winVoices: [], reader: null, starting: false,
+};
+function saveVoice() {
+  try {
+    localStorage.setItem("voiceSel", voice.sel); localStorage.setItem("voiceAuto", voice.auto ? "1" : "0");
+    localStorage.setItem("voiceStyle", voice.style); localStorage.setItem("voiceSpeed", String(voice.speed));
+  } catch {}
+}
+function loadWinVoices() {
+  if (!window.speechSynthesis) return;
+  voice.winVoices = speechSynthesis.getVoices().filter((v) => v.localService !== false || /microsoft/i.test(v.name));
+}
+if (window.speechSynthesis) { loadWinVoices(); speechSynthesis.onvoiceschanged = () => { loadWinVoices(); drawVoicePicker(); }; }
+async function refreshVoiceInfo() { try { voice.info = await api("/api/action", { action: "voice-info" }); } catch { voice.info = null; } drawVoicePicker(); return voice.info; }
+function mynahVoices() { const i = voice.info; return i ? (i.running && i.mynah ? i.mynah.voices : i.folderVoice) || [] : []; }
+
+// Plain words to say: no code, no markdown symbols.
+function speakable(mdText) {
+  let t = mdText || "";
+  const fences = (t.match(/```/g) || []).length;
+  if (fences % 2) t = t.slice(0, t.lastIndexOf("```"));         // a code block still streaming in
+  t = t.replace(/```[\s\S]*?```/g, " (code shown on screen.) ")
+    .replace(/^\s*\|.*\|\s*$/gm, " ")                              // tables
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+(.*)$/gm, "$1.")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/(\*\*|__|\*|_|~~)(?=\S)([^*_~\n]+?)\1/g, "$2")
+    .replace(/https?:\/\/\S+/g, "a link")
+    .replace(/[#*_~>|]/g, " ");
+  return t.replace(/\s+/g, " ").trim();
+}
+// Sentences grouped into pieces of up to ~220 characters.
+function speechPieces(text, final) {
+  const sents = text.match(/[^.!?…]+(?:[.!?…]+["')\]]*|$)/g) || [];
+  let done = sents.map((s) => s.trim()).filter(Boolean);
+  if (!final && done.length && !/[.!?…]["')\]]*$/.test(done[done.length - 1])) done = done.slice(0, -1);
+  const out = [];
+  for (const s of done) {
+    if (out.length && out[out.length - 1].length + s.length < 220) out[out.length - 1] += " " + s;
+    else out.push(s);
+  }
+  return out;
+}
+
+class Reader {
+  constructor(sel, onEnd) {
+    this.sel = sel; this.onEnd = onEnd; this.queue = []; this.taken = 0; this.final = false;
+    this.stopped = false; this.playing = false; this.audio = null; this.fetches = []; this.text = "";
+  }
+  // Give it the reply so far; it speaks each finished sentence once.
+  feed(mdText, final) {
+    if (this.stopped) return;
+    this.text = speakable(mdText);
+    const pieces = speechPieces(this.text, final);
+    // While streaming, only hand over pieces that can't grow any more.
+    const ready = final ? pieces : pieces.slice(0, -1);
+    for (let i = this.taken; i < ready.length; i++) this.queue.push(ready[i]);
+    this.taken = Math.max(this.taken, ready.length);
+    this.final = final;
+    this.pump();
+  }
+  stop() {
+    this.stopped = true; this.queue = [];
+    if (this.audio) { this.audio.pause(); this.audio = null; }
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    this.finish();
+  }
+  finish() { if (!this.ended) { this.ended = true; this.onEnd && this.onEnd(this); } }
+  pump() {
+    if (this.sel.startsWith("mynah:")) this.prefetch();
+    if (!this.playing) this.playNext();
+  }
+  prefetch() {
+    // Make the next two pieces while the current one plays.
+    while (this.fetches.length < 2 && this.queue.length) {
+      const text = this.queue.shift();
+      this.fetches.push(fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice: this.sel.slice(6), style: voice.style, speed: voice.speed }) })
+        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); }));
+    }
+  }
+  async playNext() {
+    if (this.stopped) return;
+    if (this.sel.startsWith("win:")) {
+      if (!this.queue.length) { if (this.final) this.finish(); return; }
+      this.playing = true;
+      const u = new SpeechSynthesisUtterance(this.queue.shift());
+      const v = voice.winVoices.find((x) => x.name === this.sel.slice(4));
+      if (v) u.voice = v;
+      u.rate = voice.speed;
+      u.onend = u.onerror = () => { this.playing = false; this.playNext(); };
+      speechSynthesis.speak(u);
+      return;
+    }
+    this.prefetch();
+    if (!this.fetches.length) { if (this.final) this.finish(); return; }
+    this.playing = true;
+    let blob;
+    try { blob = await this.fetches.shift(); }
+    catch (e) { toast(e.message, true); this.stop(); return; }
+    if (this.stopped) return;
+    const url = URL.createObjectURL(blob);
+    this.audio = new Audio(url);
+    const next = () => { URL.revokeObjectURL(url); this.playing = false; this.audio = null; this.playNext(); };
+    this.audio.onended = next; this.audio.onerror = next;
+    this.prefetch();
+    this.audio.play().catch(next);
+  }
+}
+
+// Make sure the chosen voice can speak; starts Mynah in the background if needed.
+async function voiceReady() {
+  if (!voice.sel) { toast("Pick a voice first (the 🔈 menu at the top of the chat)", true); return false; }
+  if (voice.sel.startsWith("win:")) return !!window.speechSynthesis;
+  let i = await refreshVoiceInfo();
+  if (i && i.running && i.mynah.ready) return true;
+  if (!i || (!i.running && !i.canStart)) {
+    toast(i && i.tooOld ? "Mynah needs an update to share its voices: Settings → Voice → Update Mynah" : "Mynah isn't running. Open Mynah, or set it up in Settings → Voice", true);
+    return false;
+  }
+  if (!i.running) { try { await api("/api/action", { action: "mynah-start" }); } catch (e) { toast(e.message || String(e), true); return false; } }
+  voice.starting = true; drawVoicePicker();
+  toast("Starting Mynah's voice engine… the first time can take a minute");
+  for (let t = 0; t < 180; t++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    i = await refreshVoiceInfo();
+    if (i && i.running && i.mynah.ready) { voice.starting = false; drawVoicePicker(); return true; }
+  }
+  voice.starting = false; drawVoicePicker();
+  toast("Mynah didn't start in time. Try opening Mynah itself to see what's wrong.", true);
+  return false;
+}
+function stopReading() { if (voice.reader) voice.reader.stop(); voice.reader = null; }
+function newReader(key) {
+  stopReading();
+  const r = new Reader(voice.sel, (rd) => { if (voice.reader === rd) { voice.reader = null; markReading(); } });
+  r.key = key; voice.reader = r; markReading();
+  return r;
+}
+async function readMessage(key, text) {
+  if (voice.reader && voice.reader.key === key) { stopReading(); markReading(); return; }
+  if (!(await voiceReady())) return;
+  newReader(key).feed(text, true);
+}
+async function saveReplyAudio(btn, text) {
+  if (!voice.sel) return toast("Pick a voice first (the 🔈 menu at the top of the chat)", true);
+  const pieces = speechPieces(speakable(text), true);
+  if (!pieces.length) return toast("There's nothing to say in that reply", true);
+  if (jobFor("voice-save")) return toast("Already saving one. Wait for it to finish.", true);
+  const title = (chat.cur && chat.cur.title) || "Chat reply";
+  const j = await act("voice-save", { pieces, voice: voice.sel, style: voice.style, speed: voice.speed, title });
+  if (!j) return;
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…';
+  const t = setInterval(() => {
+    const job = JOBS.find((x) => x.id === j.id);
+    if (job && job.status === "running") {
+      if (job.progress > 0) btn.innerHTML = `<span class="spin"></span> Saving… ${Math.round(job.progress * 100)}%`;
+      return;
+    }
+    if (!job) return;
+    clearInterval(t);
+    btn.disabled = false; btn.textContent = "💾 Save audio";
+    if (job.status === "done") {
+      const name = (job.result && job.result.name) || "the file";
+      modal(`<h2>Saved</h2><p>${esc(name)} is in your <b>Documents\\AI Chat Audio</b> folder.</p>
+        <div class="actions"><button class="btn" id="mOpenAudio">Open folder</button><button class="btn primary" data-close>OK</button></div>`,
+        () => { $("#mOpenAudio").onclick = () => act("open-folder", { which: "voice-audio" }); });
+    } else if (job.error) toast(job.error, true);
+  }, 700);
+}
+function markReading() {
+  document.querySelectorAll("[data-read]").forEach((b) => {
+    const on = voice.reader && voice.reader.key === b.dataset.read;
+    b.textContent = on ? "⏹ Stop" : "🔊 Read aloud"; b.classList.toggle("on", !!on);
+  });
+}
+function drawVoiceCard() {
+  const box = $("#voiceCard");
+  if (!box) return;
+  const i = voice.info;
+  if (!i) return;
+  const upd = jobFor("mynah-update");
+  let state;
+  if (i.running) state = `<span class="badge ok">● Running${i.mynah.background ? " in the background" : ""}</span> <span class="small muted">Mynah ${esc(i.mynah.version)}${i.mynah.ready ? (i.mynah.device === "cuda" ? " · on your graphics card" : " · on the processor (slow)") : " · loading the voice engine…"}</span>`;
+  else if (!i.dir) state = `<span class="badge warn">Not found</span>`;
+  else if (i.tooOld) state = `<span class="badge warn">Needs an update</span> <span class="small muted">Version ${esc(i.version)} can't share its voices yet. Update to 1.3 or newer.</span>`;
+  else if (!i.installed) state = `<span class="badge warn">Setup not finished</span> <span class="small muted">Start Mynah once with Start Mynah.bat.</span>`;
+  else state = `<span class="badge">Not running</span> <span class="small muted">Version ${esc(i.version)}. It starts in the background when a 🐦 voice needs to speak.</span>`;
+  const voices = mynahVoices();
+  const styles = (i.running && i.mynah.styles) || ["Normal", "Calm", "Expressive", "Very dramatic"];
+  box.innerHTML = `<h2>Voice (read chats aloud)</h2>
+    <p class="small muted" style="margin-top:-6px">Pick a voice at the top of the Chat page, then press 🔊 Read aloud under a reply, or turn on Auto-read. Windows voices work straight away. 🐦 voices are your own cloned voices from <button class="link" data-url="https://github.com/kefirman9000/mynah">Mynah</button>.</p>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Mynah</div><div class="setting-text">${state}</div>
+      <div class="setting-text mono" style="word-break:break-all">${i.dir ? esc(i.dir) : "Not found in Documents, Downloads or Desktop."}</div>
+      ${voices.length ? `<div class="setting-text">Your voices: ${voices.map((v) => `<span class="badge">🐦 ${esc(v)}</span>`).join(" ")}</div>` : i.dir ? `<div class="setting-text">No saved voices yet. Make one in Mynah first.</div>` : ""}</div>
+      <div class="row wrap" style="flex:none;justify-content:flex-end;max-width:300px">
+        ${i.dir ? `<button class="btn ${i.tooOld ? "primary" : ""} sm" id="mynahUpdate" ${upd || S.offline ? "disabled" : ""}>${upd ? '<span class="spin"></span> Updating…' : "⬇ Update Mynah"}</button>` : ""}
+        ${i.canStart && !i.running ? `<button class="btn sm" id="mynahStart">Start now</button>` : ""}
+        <button class="btn sm" id="mynahFind">Find it</button><button class="btn sm" id="mynahPick">Choose…</button>
+      </div></div>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Speaking style</div><div class="setting-text">For 🐦 Mynah voices.</div></div>
+      <div class="seg">${styles.map((st) => `<button data-vstyle="${esc(st)}" class="${voice.style === st ? "on" : ""}">${esc(st)}</button>`).join("")}</div></div>
+    <div class="setting"><div class="setting-body"><div class="setting-title">Speed</div><div class="setting-text">How fast replies are read.</div></div>
+      <div class="seg">${[[0.85, "Slower"], [1, "Normal"], [1.15, "Faster"], [1.3, "Fast"]].map(([v, l]) => `<button data-vspeed="${v}" class="${Math.abs(voice.speed - v) < 0.01 ? "on" : ""}">${l}</button>`).join("")}</div></div>
+    <p class="small faint" style="margin-bottom:0">Mynah's voice engine uses about 3 to 5 GB of graphics memory next to your AI model. When this app starts it, it closes again after 30 minutes without use.</p>`;
+  box.querySelectorAll("[data-url]").forEach((b) => (b.onclick = () => act("open-url", { url: b.dataset.url })));
+  box.querySelectorAll("[data-vstyle]").forEach((b) => (b.onclick = () => { voice.style = b.dataset.vstyle; saveVoice(); drawVoiceCard(); }));
+  box.querySelectorAll("[data-vspeed]").forEach((b) => (b.onclick = () => { voice.speed = +b.dataset.vspeed; saveVoice(); drawVoiceCard(); }));
+  const on = (id, fn) => { const b = $(id, box); if (b) b.onclick = fn; };
+  on("#mynahFind", async () => { const r = await act("mynah-find"); if (r) { voice.info = r; toast("Found Mynah"); } drawVoiceCard(); });
+  on("#mynahPick", async () => { const r = await act("mynah-pick"); if (r) voice.info = r; drawVoiceCard(); });
+  on("#mynahStart", async () => { await act("mynah-start", {}, "Starting Mynah in the background…"); setTimeout(() => refreshVoiceInfo().then(drawVoiceCard), 3000); });
+  on("#mynahUpdate", async () => {
+    const j = await act("mynah-update");
+    drawVoiceCard();
+    const id = j && j.id;
+    const t = setInterval(async () => {
+      const job = JOBS.find((x) => x.id === id);
+      if (job && job.status === "running") return;
+      clearInterval(t);
+      if (job && job.status === "done") toast((job.result && job.result.message) || "Mynah updated");
+      refreshVoiceInfo().then(drawVoiceCard);
+    }, 1000);
+  });
+}
+
+function drawVoicePicker() {
+  const sel = $("#chatVoice");
+  if (!sel || document.activeElement === sel) return;
+  const my = mynahVoices();
+  const winOpts = voice.winVoices.map((v) => `<option value="win:${esc(v.name)}">${esc(v.name.replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, ""))}</option>`).join("");
+  const mOpts = my.map((n) => `<option value="mynah:${esc(n)}">🐦 ${esc(n)}</option>`).join("");
+  let html = `<option value="">🔇 No voice</option>`;
+  if (mOpts) html += `<optgroup label="Your voices (Mynah)${voice.info && voice.info.running ? "" : " · starts when needed"}">${mOpts}</optgroup>`;
+  if (winOpts) html += `<optgroup label="Windows voices">${winOpts}</optgroup>`;
+  if (voice.sel && !html.includes(`value="${esc(voice.sel)}"`)) html += `<option value="${esc(voice.sel)}">${esc(voice.sel.replace(/^\w+:/, ""))} (not available)</option>`;
+  if (sel.dataset.h !== html) { sel.innerHTML = html; sel.dataset.h = html; }
+  sel.value = voice.sel;
+  const auto = $("#chatAutoRead");
+  if (auto) { auto.checked = voice.auto; auto.disabled = !voice.sel; }
+  const st = $("#voiceStarting");
+  if (st) st.hidden = !voice.starting;
+}
+
 function msgHTML(m, live, key) {
   if (m.role === "user") {
     const chips = (m.files || []).map((f) => `<span class="badge info">📎 ${esc(f)}</span>`).join(" ");
@@ -1127,7 +1406,9 @@ function msgHTML(m, live, key) {
   const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : md(m.content || "");
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
-  return `<div class="msg assistant">${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}</div>`;
+  const reading = voice.reader && voice.reader.key === key;
+  const tools = !live && !m.error && m.content && m.content.trim() ? `<div class="msg-tools"><button class="msg-tool ${reading ? "on" : ""}" data-read="${esc(key)}">${reading ? "⏹ Stop" : "🔊 Read aloud"}</button><button class="msg-tool" data-saveaudio="${esc(key)}" title="Save this reply as a WAV file in Documents\\AI Chat Audio">💾 Save audio</button></div>` : "";
+  return `<div class="msg assistant">${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}${tools}</div>`;
 }
 
 function drawChat() {
@@ -1172,6 +1453,12 @@ async function sendChat() {
   $("#chatSend").textContent = "Stop";
   drawChat(); scrollChat(true);
   let last = 0;
+  const replyKey = `c-${chat.cur.id || "new"}-${chat.cur.messages.length - 1}`;
+  let reader = null;
+  if (voice.auto && voice.sel) {
+    stopReading();
+    if (await voiceReady()) reader = newReader(replyKey);
+  }
   try {
     const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think }) });
@@ -1193,7 +1480,7 @@ async function sendChat() {
           reply.content += c; reply.thinking += t;
         }
       }
-      if (Date.now() - last > 60) { last = Date.now(); drawChat(); scrollChat(); }
+      if (Date.now() - last > 60) { last = Date.now(); drawChat(); scrollChat(); if (reader) reader.feed(reply.content, false); }
     }
   } catch (e) {
     if (e.name !== "AbortError") reply.error = "Lost connection to the AI engine.";
@@ -1204,6 +1491,7 @@ async function sendChat() {
   if (reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
   if (!reply.thinking) delete reply.thinking;
   delete reply.started; delete reply.thinkStart; delete reply.noThink;
+  if (reader) { if (ctrl.signal.aborted || reply.error) reader.stop(); else reader.feed(reply.content, true); }
   drawChat(); scrollChat();
   if (!chat.cur.title) {
     const first = chat.cur.messages.find((m) => m.role === "user");
@@ -1211,7 +1499,11 @@ async function sendChat() {
     chat.cur.title = t.length > 60 ? t.slice(0, 60) + "…" : t || (first && first.files ? first.files.join(", ") : "Chat");
   }
   const saved = await act("chat-save", { chat: chat.cur });
-  if (saved) { chat.cur.id = saved.id; chat.cur.title = saved.title; $("#chatTitle").textContent = saved.title; await loadChats(); drawChatList(); }
+  if (saved) {
+    chat.cur.id = saved.id; chat.cur.title = saved.title; $("#chatTitle").textContent = saved.title;
+    if (reader && voice.reader === reader) reader.key = `c-${saved.id}-${chat.cur.messages.length - 1}`;
+    await loadChats(); drawChatList(); drawChat();
+  }
 }
 
 // ----- Code (built-in assistant) -----

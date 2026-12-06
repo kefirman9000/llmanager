@@ -28,7 +28,7 @@ func (a *App) routes(ui fs.FS) http.Handler {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:*; frame-src http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:*; media-src 'self' blob:; frame-src http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'")
 			_, _ = w.Write(b)
 			return
 		}
@@ -58,6 +58,7 @@ func (a *App) routes(ui fs.FS) http.Handler {
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	api("/api/chat/stream", a.handleChatStream)
+	api("/api/voice/speak", a.handleVoiceSpeak)
 	api("/api/upload", a.handleUpload)
 	api("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {

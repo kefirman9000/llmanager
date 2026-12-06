@@ -1,0 +1,501 @@
+package main
+
+// Reading chat replies aloud with the user's own cloned voices from Mynah
+// (github.com/kefirman9000/mynah). Mynah 1.3+ runs a small voice server on
+// 127.0.0.1:47830; this app proxies to it, so the page never talks to another
+// port, and can start Mynah in the background (no window) when needed.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const mynahAddr = "http://127.0.0.1:47830"
+const mynahClient = "Local AI Coding Manager"
+
+// MynahStatus is what Mynah's /api/status returns.
+type MynahStatus struct {
+	App        string   `json:"app"`
+	Version    string   `json:"version"`
+	Ready      bool     `json:"ready"`
+	Device     string   `json:"device"`
+	Voices     []string `json:"voices"`
+	Styles     []string `json:"styles"`
+	Background bool     `json:"background"`
+}
+
+// VoiceInfo is shown in the Chat page and Settings.
+type VoiceInfo struct {
+	Running     bool         `json:"running"`
+	Mynah       *MynahStatus `json:"mynah,omitempty"`
+	Dir         string       `json:"dir"`         // Mynah folder (saved or found)
+	Installed   bool         `json:"installed"`   // folder has a finished setup
+	Version     string       `json:"version"`     // version in the folder
+	TooOld      bool         `json:"tooOld"`      // folder is older than 1.3 (no voice server)
+	CanStart    bool         `json:"canStart"`    // we can start it in the background
+	FolderVoice []string     `json:"folderVoice"` // voices saved in the folder (even when not running)
+}
+
+var mynahHTTP = &http.Client{Timeout: 2 * time.Second}
+
+func mynahRequest(method, path string, body []byte, timeout time.Duration) (*http.Response, error) {
+	req, err := http.NewRequest(method, mynahAddr+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Mynah-Client", mynahClient)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	c := mynahHTTP
+	if timeout > 0 {
+		c = &http.Client{Timeout: timeout}
+	}
+	return c.Do(req)
+}
+
+func mynahStatus() *MynahStatus {
+	r, err := mynahRequest("GET", "/api/status", nil, 0)
+	if err != nil {
+		return nil
+	}
+	defer r.Body.Close()
+	var s MynahStatus
+	if r.StatusCode != 200 || json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&s) != nil || s.App != "mynah" {
+		return nil
+	}
+	return &s
+}
+
+// isMynahDir reports whether dir looks like a Mynah folder.
+func isMynahDir(dir string) bool {
+	for _, f := range []string{"launch.py", "engine.py", "VERSION"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// findMynah looks in the usual places (Documents, Downloads, Desktop, home,
+// and one or two folders below them, e.g. Downloads\Mynah-1.2.0-windows\Mynah).
+func findMynah() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	roots := []string{filepath.Join(home, "Documents"), filepath.Join(home, "Downloads"), filepath.Join(home, "Desktop"),
+		filepath.Join(home, "OneDrive", "Documents"), filepath.Join(home, "OneDrive", "Desktop"), home}
+	best, bestVer := "", ""
+	consider := func(d string) {
+		if isMynahDir(d) {
+			v := readTrim(filepath.Join(d, "VERSION"))
+			if best == "" || versionLess(bestVer, v) {
+				best, bestVer = d, v
+			}
+		}
+	}
+	for _, r := range roots {
+		l1, _ := os.ReadDir(r)
+		for _, e := range l1 {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			d1 := filepath.Join(r, e.Name())
+			consider(d1)
+			if !strings.Contains(strings.ToLower(e.Name()), "mynah") {
+				continue
+			}
+			l2, _ := os.ReadDir(d1)
+			for _, e2 := range l2 {
+				if e2.IsDir() {
+					consider(filepath.Join(d1, e2.Name()))
+				}
+			}
+		}
+	}
+	return best
+}
+
+func readTrim(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func mynahPython(dir string, windowless bool) string {
+	exe := "python"
+	if windowless {
+		exe = "pythonw"
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(dir, ".venv", "Scripts", exe+".exe")
+	}
+	return filepath.Join(dir, ".venv", "bin", "python")
+}
+
+// mynahDir is the saved folder, or one found on disk (saved for next time).
+func (a *App) mynahDir() string {
+	if d := a.cfg.get().MynahDir; d != "" && isMynahDir(d) {
+		return d
+	}
+	d := findMynah()
+	if d != "" {
+		_ = a.cfg.update(func(c *Config) { c.MynahDir = d })
+	}
+	return d
+}
+
+func (a *App) voiceInfo() VoiceInfo {
+	v := VoiceInfo{Mynah: mynahStatus(), FolderVoice: []string{}}
+	v.Running = v.Mynah != nil
+	v.Dir = a.mynahDir()
+	if v.Dir != "" {
+		v.Version = readTrim(filepath.Join(v.Dir, "VERSION"))
+		_, err := os.Stat(mynahPython(v.Dir, true))
+		v.Installed = err == nil
+		_, err = os.Stat(filepath.Join(v.Dir, "voiceserver.py"))
+		v.TooOld = err != nil
+		v.CanStart = v.Installed && !v.TooOld
+		if es, err := os.ReadDir(filepath.Join(v.Dir, "voices")); err == nil {
+			for _, e := range es {
+				if _, err := os.Stat(filepath.Join(v.Dir, "voices", e.Name(), "reference.wav")); err == nil {
+					v.FolderVoice = append(v.FolderVoice, e.Name())
+				}
+			}
+		}
+	}
+	return v
+}
+
+// startMynah starts Mynah's voice server with no window. It quits by itself
+// after 30 idle minutes, freeing graphics memory for the AI models.
+func (a *App) startMynah() error {
+	if mynahStatus() != nil {
+		return nil
+	}
+	v := a.voiceInfo()
+	switch {
+	case v.Dir == "":
+		return errors.New("couldn't find Mynah on this computer. Choose its folder in Settings → Voice")
+	case !v.Installed:
+		return errors.New("Mynah's setup isn't finished. Start Mynah once (Start Mynah.bat), then try again")
+	case v.TooOld:
+		return errors.New("this Mynah is too old to share its voices. Press Update Mynah in Settings → Voice")
+	}
+	c := hiddenCmd(mynahPython(v.Dir, true), "launch.py", "--server", "--idle-exit", "1800")
+	c.Dir = v.Dir
+	if err := c.Start(); err != nil {
+		return fmt.Errorf("couldn't start Mynah: %w", err)
+	}
+	go func() { _ = c.Wait() }()
+	return nil
+}
+
+// updateMynah runs Mynah's own updater, then restarts a background server so it uses the new code.
+func (a *App) updateMynah(h *jobHandle) error {
+	v := a.voiceInfo()
+	if v.Dir == "" {
+		return errors.New("couldn't find Mynah on this computer. Choose its folder in Settings → Voice")
+	}
+	py := mynahPython(v.Dir, false)
+	if _, err := os.Stat(py); err != nil {
+		return errors.New("Mynah's setup isn't finished. Start Mynah once (Start Mynah.bat), then try again")
+	}
+	h.set(-1, "Downloading the newest Mynah…")
+	c := hiddenCmd(py, "updater.py")
+	c.Dir = v.Dir
+	out, err := c.CombinedOutput()
+	h.logf("%s", strings.TrimSpace(string(out)))
+	if err != nil {
+		return fmt.Errorf("the update didn't work: %s", tailLines(string(out), 2))
+	}
+	nv := readTrim(filepath.Join(v.Dir, "VERSION"))
+	restarted := false
+	if s := mynahStatus(); s != nil && s.Background && s.Version != nv {
+		if r, err := mynahRequest("POST", "/api/quit", []byte("{}"), 0); err == nil {
+			r.Body.Close()
+			for i := 0; i < 20 && mynahStatus() != nil; i++ {
+				time.Sleep(250 * time.Millisecond)
+			}
+			restarted = a.startMynah() == nil
+		}
+	}
+	msg := "Mynah is up to date (" + nv + ")."
+	if nv != v.Version {
+		msg = "Updated Mynah to " + nv + "."
+		if s := mynahStatus(); s != nil && !s.Background && !restarted {
+			msg += " Restart the Mynah window to use it."
+		}
+	}
+	h.setResult(map[string]string{"message": msg, "version": nv})
+	h.set(1, msg)
+	return nil
+}
+
+func tailLines(s string, n int) string {
+	ls := strings.Split(strings.TrimSpace(s), "\n")
+	if len(ls) > n {
+		ls = ls[len(ls)-n:]
+	}
+	return strings.TrimSpace(strings.Join(ls, " "))
+}
+
+func versionLess(a, b string) bool {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < 3; i++ {
+		var x, y int
+		if i < len(pa) {
+			fmt.Sscan(pa[i], &x)
+		}
+		if i < len(pb) {
+			fmt.Sscan(pb[i], &y)
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
+}
+
+// handleVoiceSpeak proxies one piece of text to Mynah and returns the WAV.
+func (a *App) handleVoiceSpeak(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, "bad request", 400)
+		return
+	}
+	resp, err := mynahRequest("POST", "/api/speak", body, 3*time.Minute)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Mynah isn't running."})
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 200<<20))
+}
+
+// ----- Saving a reply as an audio file -----
+
+// voiceAudioDir is where saved replies go: Documents\AI Chat Audio.
+func voiceAudioDir() string {
+	home, _ := os.UserHomeDir()
+	docs := filepath.Join(home, "Documents")
+	if _, err := os.Stat(docs); err != nil {
+		docs = home
+	}
+	return filepath.Join(docs, "AI Chat Audio")
+}
+
+// safeFileName turns a chat title into a file name Windows accepts.
+func safeFileName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		switch {
+		case r < 32 || strings.ContainsRune(`<>:"/\|?*`, r):
+			b.WriteRune(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	if len([]rune(out)) > 60 {
+		out = string([]rune(out)[:60])
+	}
+	out = strings.TrimRight(out, ". ")
+	if out == "" {
+		out = "Chat reply"
+	}
+	return out
+}
+
+// uniquePath adds " (2)", " (3)"… so nothing is overwritten.
+func uniquePath(dir, name, ext string) string {
+	p := filepath.Join(dir, name+ext)
+	for i := 2; ; i++ {
+		if _, err := os.Stat(p); err != nil {
+			return p
+		}
+		p = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", name, i, ext))
+	}
+}
+
+// pcmFromWAV returns the sample data and format of a PCM WAV file.
+func pcmFromWAV(b []byte) (data []byte, rate, channels, bits int, err error) {
+	if len(b) < 12 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return nil, 0, 0, 0, errors.New("not a WAV file")
+	}
+	for i := 12; i+8 <= len(b); {
+		id := string(b[i : i+4])
+		n := int(uint32(b[i+4]) | uint32(b[i+5])<<8 | uint32(b[i+6])<<16 | uint32(b[i+7])<<24)
+		body := i + 8
+		end := body + n
+		if end > len(b) {
+			end = len(b)
+		}
+		switch id {
+		case "fmt ":
+			if end-body >= 16 {
+				channels = int(b[body+2]) | int(b[body+3])<<8
+				rate = int(b[body+4]) | int(b[body+5])<<8 | int(b[body+6])<<16 | int(b[body+7])<<24
+				bits = int(b[body+14]) | int(b[body+15])<<8
+			}
+		case "data":
+			data = b[body:end]
+		}
+		i = body + n + n%2
+	}
+	if data == nil || rate == 0 {
+		return nil, 0, 0, 0, errors.New("WAV file has no sound")
+	}
+	return data, rate, channels, bits, nil
+}
+
+func wavFile(pcm []byte, rate, channels, bits int) []byte {
+	var h bytes.Buffer
+	le32 := func(v int) { h.Write([]byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)}) }
+	le16 := func(v int) { h.Write([]byte{byte(v), byte(v >> 8)}) }
+	h.WriteString("RIFF")
+	le32(36 + len(pcm))
+	h.WriteString("WAVEfmt ")
+	le32(16)
+	le16(1)
+	le16(channels)
+	le32(rate)
+	le32(rate * channels * bits / 8)
+	le16(channels * bits / 8)
+	le16(bits)
+	h.WriteString("data")
+	le32(len(pcm))
+	h.Write(pcm)
+	return h.Bytes()
+}
+
+// saveSpeech makes one WAV of the whole reply and saves it. pieces are the
+// sentences the page already split the reply into (code and markdown removed).
+func (a *App) saveSpeech(h *jobHandle, pieces []string, voiceSel, style string, speed float64, title string) error {
+	dir := voiceAudioDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := uniquePath(dir, safeFileName(title), ".wav")
+	switch {
+	case strings.HasPrefix(voiceSel, "mynah:"):
+		if mynahStatus() == nil {
+			if err := a.startMynah(); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < 180; i++ {
+			if s := mynahStatus(); s != nil && s.Ready {
+				break
+			}
+			h.set(-1, "Waiting for Mynah's voice engine to start…")
+			time.Sleep(time.Second)
+		}
+		var all []byte
+		rate, ch, bits := 0, 0, 0
+		for i, p := range pieces {
+			if h.cancelled() {
+				return errors.New("stopped")
+			}
+			h.set(float64(i)/float64(len(pieces)), fmt.Sprintf("Speaking part %d of %d", i+1, len(pieces)))
+			body, _ := json.Marshal(map[string]any{"text": p, "voice": strings.TrimPrefix(voiceSel, "mynah:"), "style": style, "speed": speed})
+			r, err := mynahRequest("POST", "/api/speak", body, 3*time.Minute)
+			if err != nil {
+				return errors.New("Mynah stopped answering")
+			}
+			wav, _ := io.ReadAll(io.LimitReader(r.Body, 200<<20))
+			r.Body.Close()
+			if r.StatusCode != 200 {
+				var e struct{ Error string }
+				_ = json.Unmarshal(wav, &e)
+				return fmt.Errorf("Mynah couldn't speak: %s", e.Error)
+			}
+			pcm, rr, cc, bb, err := pcmFromWAV(wav)
+			if err != nil {
+				return err
+			}
+			if rate == 0 {
+				rate, ch, bits = rr, cc, bb
+			}
+			if len(all) > 0 {
+				all = append(all, make([]byte, rate*ch*bits/8/4)...) // quarter-second pause
+			}
+			all = append(all, pcm...)
+		}
+		if err := os.WriteFile(path, wavFile(all, rate, ch, bits), 0o644); err != nil {
+			return err
+		}
+	case strings.HasPrefix(voiceSel, "win:"):
+		h.set(-1, "Speaking with the Windows voice…")
+		if err := windowsSpeechToFile(strings.Join(pieces, " "), strings.TrimPrefix(voiceSel, "win:"), speed, path); err != nil {
+			return err
+		}
+	default:
+		return errors.New("pick a voice first (the menu at the top of the chat)")
+	}
+	h.setResult(map[string]string{"path": path, "name": filepath.Base(path)})
+	h.set(1, "Saved "+filepath.Base(path))
+	return nil
+}
+
+// windowsSpeechToFile uses Windows' built-in voices (System.Speech) to write a WAV.
+// The text and voice name go through a file and environment variables, never
+// into the script itself.
+func windowsSpeechToFile(text, voiceName string, speed float64, out string) error {
+	if runtime.GOOS != "windows" {
+		return errors.New("Windows voices can only be saved on Windows. Pick a 🐦 Mynah voice instead")
+	}
+	tmp, err := os.CreateTemp("", "aicm-speech-*.txt")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, _ = tmp.WriteString(text)
+	tmp.Close()
+	rate := int((speed - 1) * 10) // System.Speech rate: -10..10
+	if rate < -10 {
+		rate = -10
+	} else if rate > 10 {
+		rate = 10
+	}
+	script := `Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$want = $env:AICM_VOICE
+$words = ($want -replace '^Microsoft\s+','' -split '[\s-]+')[0]
+$v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and ($_.VoiceInfo.Name -eq $want -or ($words -and $_.VoiceInfo.Name -like "*$words*")) } | Select-Object -First 1
+if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }
+$s.Rate = [int]$env:AICM_RATE
+$s.SetOutputToWaveFile($env:AICM_OUT)
+$s.Speak([IO.File]::ReadAllText($env:AICM_TEXT, [Text.Encoding]::UTF8))
+$s.Dispose()`
+	c := hiddenCmd("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	c.Env = append(os.Environ(), "AICM_VOICE="+voiceName, "AICM_RATE="+fmt.Sprint(rate), "AICM_OUT="+out, "AICM_TEXT="+tmp.Name())
+	if b, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("Windows couldn't save the speech: %s", tailLines(string(b), 2))
+	}
+	if st, err := os.Stat(out); err != nil || st.Size() < 100 {
+		return errors.New("Windows didn't make any sound for that text")
+	}
+	return nil
+}

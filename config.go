@@ -46,6 +46,7 @@ type Config struct {
 	BuiltinChosen      bool      `json:"builtinChosen,omitempty"`
 	FastMemory         bool      `json:"fastMemory,omitempty"`    // flash attention + 8-bit memory cache in Ollama
 	NoUpdateCheck      bool      `json:"noUpdateCheck,omitempty"` // don't look for new versions of the app
+	MynahDir           string    `json:"mynahDir,omitempty"`      // Mynah voice cloner folder (for reading chats aloud)
 }
 
 type configStore struct {

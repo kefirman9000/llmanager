@@ -4,6 +4,9 @@
 
 - **Chat models**: the Models page now offers models picked for chatting and writing (Qwen 3.8, Gemma 4, Mistral Small 3.2 and more), alongside the coding ones, with a "Best for your PC" pick for each.
 - **Uncensored models**: community versions with refusals removed (Qwen 3.8, Qwen 3.6, Gemma 4, Qwen 3.5 "Rana", Dolphin 3).
+- **Read aloud**: press 🔊 Read aloud under any chat reply, or turn on Auto-read to hear replies as they're written. Use Windows voices, or your own cloned voices from [Mynah](https://github.com/kefirman9000/mynah) (🐦). The app finds Mynah, starts it in the background when needed, and lets it close after 30 idle minutes.
+- **Save audio**: 💾 saves a reply as a WAV file in Documents\AI Chat Audio.
+- **Settings → Voice**: Mynah status, your voices, speaking style, speed, and an **Update Mynah** button.
 - **Filters**: show Chat or Coding models, Standard or Uncensored, and narrow by "Thinks", "Sees pictures", "Works on files", "Small & quick" or "Runs well here". Your filters are remembered.
 
 ## 1.5.0

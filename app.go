@@ -450,6 +450,7 @@ func str(m map[string]any, k string) string {
 var needsInternet = map[string]string{
 	"install-ollama": "install Ollama", "update-ollama": "update Ollama", "pull": "download models",
 	"pull-recommended": "download models", "install-opencode": "install OpenCode", "open-url": "open web pages",
+	"mynah-update": "update Mynah",
 }
 
 func (a *App) action(req map[string]any) (any, error) {
@@ -621,6 +622,59 @@ func (a *App) action(req map[string]any) (any, error) {
 		// Start the assistant in the projects folder without a project.
 		return nil, a.launch("", str(req, "model"), "terminal")
 
+	case "voice-info":
+		return a.voiceInfo(), nil
+
+	case "mynah-start":
+		return nil, a.startMynah()
+
+	case "mynah-update":
+		return a.jobs.start("mynah-update", "", "Updating Mynah", a.updateMynah), nil
+
+	case "voice-save":
+		var pieces []string
+		if arr, ok := req["pieces"].([]any); ok {
+			for _, x := range arr {
+				if t, ok := x.(string); ok && strings.TrimSpace(t) != "" && len(pieces) < 400 {
+					pieces = append(pieces, t)
+				}
+			}
+		}
+		if len(pieces) == 0 {
+			return nil, errors.New("there's nothing to say in that reply")
+		}
+		speed, _ := req["speed"].(float64)
+		if speed < 0.5 || speed > 2 {
+			speed = 1
+		}
+		sel, style, title := str(req, "voice"), str(req, "style"), str(req, "title")
+		return a.jobs.start("voice-save", "", "Saving the reply as audio", func(h *jobHandle) error {
+			return a.saveSpeech(h, pieces, sel, style, speed, title)
+		}), nil
+
+	case "mynah-find":
+		d := findMynah()
+		if d == "" {
+			return nil, errors.New("couldn't find Mynah in Documents, Downloads or Desktop. Press Choose… and pick its folder")
+		}
+		_ = a.cfg.update(func(c *Config) { c.MynahDir = d })
+		return a.voiceInfo(), nil
+
+	case "mynah-pick":
+		p, err := pickFolder("Choose your Mynah folder")
+		if err != nil || p == "" {
+			return nil, err
+		}
+		if !isMynahDir(p) {
+			if sub := filepath.Join(p, "Mynah"); isMynahDir(sub) {
+				p = sub
+			} else {
+				return nil, errors.New("that folder doesn't look like Mynah (it should have Start Mynah.bat and launch.py in it)")
+			}
+		}
+		_ = a.cfg.update(func(c *Config) { c.MynahDir = p })
+		return a.voiceInfo(), nil
+
 	case "pick-folder":
 		p, err := pickFolder("Choose a folder")
 		if err != nil {
@@ -676,6 +730,9 @@ func (a *App) action(req map[string]any) (any, error) {
 			path = ollamaModelsDir()
 		} else if str(req, "which") == "data" {
 			path = a.dataDir
+		} else if str(req, "which") == "voice-audio" {
+			path = voiceAudioDir()
+			_ = os.MkdirAll(path, 0o755)
 		}
 		if path == "" {
 			return nil, errors.New("folder not found")
