@@ -31,7 +31,7 @@ const (
 
 // appVersion is set by the release build from the Git tag
 // (-ldflags "-X main.appVersion=1.5.0").
-var appVersion = "1.6.0"
+var appVersion = "1.6.1"
 
 //go:embed ui
 var uiFS embed.FS
@@ -57,6 +57,17 @@ func main() {
 	for i := 0; err != nil && *afterUpdate && i < 60; i++ {
 		time.Sleep(500 * time.Millisecond)
 		ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	}
+	if err != nil && flag.Arg(0) == "" && !*afterUpdate {
+		// An older version is running? Take over from it instead of showing it.
+		if tok, rerr := os.ReadFile(tokenFile); rerr == nil {
+			if l, handled := takeOver(*port, strings.TrimSpace(string(tok))); handled {
+				if l == nil {
+					return // the installed copy was updated and started
+				}
+				ln, err = l, nil
+			}
+		}
 	}
 	if err != nil {
 		if tok, rerr := os.ReadFile(tokenFile); rerr == nil {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- **Opening a newer version now takes over**: if an older version is still running (for example in the tray), the new one closes it and updates the installed copy, instead of just showing the old window.
+- **Updates are found sooner**: the app checks every 3 hours, and again whenever you open its window if the last check was over 30 minutes ago.
+
 ## 1.6.0
 
 - **Chat models**: the Models page now offers models picked for chatting and writing (Qwen 3.8, Gemma 4, Mistral Small 3.2 and more), alongside the coding ones, with a "Best for your PC" pick for each.

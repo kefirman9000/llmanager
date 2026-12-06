@@ -59,6 +59,7 @@ func newApp(dataDir, token, iconPath string, port int) *App {
 func (a *App) url() string { return fmt.Sprintf("http://127.0.0.1:%d/", a.port) }
 
 func (a *App) showWindow() {
+	go a.checkUpdateIfStale(30 * time.Minute)
 	if a.noWindow {
 		return
 	}

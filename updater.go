@@ -163,9 +163,9 @@ func (a *App) checkUpdate(ctx context.Context) (UpdateInfo, error) {
 	return a.updateStatus(), nil
 }
 
-// updateLoop checks shortly after start and then twice a day.
+// updateLoop checks shortly after start and then every 3 hours.
 func (a *App) updateLoop() {
-	time.Sleep(45 * time.Second)
+	time.Sleep(15 * time.Second)
 	for {
 		if !a.cfg.get().NoUpdateCheck && !a.cfg.get().Offline {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -175,9 +175,27 @@ func (a *App) updateLoop() {
 		select {
 		case <-a.quit:
 			return
-		case <-time.After(12 * time.Hour):
+		case <-time.After(3 * time.Hour):
 		}
 	}
+}
+
+// checkUpdateIfStale checks again when the last check is older than maxAge
+// (used when the window is opened from the tray).
+func (a *App) checkUpdateIfStale(maxAge time.Duration) {
+	cfg := a.cfg.get()
+	if cfg.NoUpdateCheck || cfg.Offline {
+		return
+	}
+	updMu.Lock()
+	last := updInfo.Checked
+	updMu.Unlock()
+	if !last.IsZero() && time.Since(last) < maxAge {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, _ = a.checkUpdate(ctx)
 }
 
 // cleanupOldUpdate removes the previous version left behind by an update.
