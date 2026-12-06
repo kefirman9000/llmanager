@@ -540,3 +540,7 @@ main.chatmode { padding: 0; overflow: hidden; }
 .cast-chip select { max-width: 150px; font-size: 12px; padding: 2px 4px; }
 .cast-chip button { border: 0; background: none; cursor: pointer; color: var(--faint); padding: 0 6px; }
 .msg.assistant .who { font-size: 12.5px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+.bubble.scene .scene-line + .scene-line { margin-top: 14px; }
+.bubble.scene .who { margin-bottom: 2px; }
+.bubble.scene .line-text > p:first-child { margin-top: 0; }
+.bubble.scene .line-text > p:last-child { margin-bottom: 0; }

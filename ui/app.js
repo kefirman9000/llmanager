@@ -1319,7 +1319,7 @@ function bubbleFor(key) {
 // Letters and digits of the visible text (not code), with where each one is.
 function textMap(bubble) {
   const map = []; let norm = "";
-  const w = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("pre, .codeblock-head, button, textarea") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const w = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("pre, .codeblock-head, button, textarea, .who") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
   for (let n = w.nextNode(); n; n = w.nextNode()) {
     const t = n.data;
     for (let i = 0; i < t.length; i++) {
@@ -1385,26 +1385,38 @@ function domPieces(bubble) {
 }
 
 class Reader {
+  // sel: the voice to use for anything without its own. In scenes (group chats) each piece carries its own voice.
   constructor(sel, onEnd) {
-    this.sel = sel; this.onEnd = onEnd; this.queue = []; this.taken = 0; this.final = false;
-    this.stopped = false; this.playing = false; this.audio = null; this.fetches = []; this.text = ""; this.ends = [];
+    this.sel = sel; this.onEnd = onEnd; this.items = []; this.taken = 0; this.final = false;
+    this.stopped = false; this.playing = false; this.audio = null; this.text = ""; this.ends = [];
   }
   // Give it the reply so far; it speaks each finished sentence once.
   feed(mdText, final) {
     if (this.stopped) return;
-    this.text = speakable(mdText);
-    const pieces = speechPieces(this.text, final);
+    let pieces;
+    if (this.scene) {
+      // "[Name] line" scenes: every line in its speaker's voice.
+      const segs = parseScene(mdText);
+      pieces = [];
+      segs.forEach((g, i) => {
+        const lastSeg = i === segs.length - 1;
+        for (const t of speechPieces(speakable(g.text), final || !lastSeg)) pieces.push({ text: t, sel: voiceForName(g.name) || this.sel });
+      });
+    } else {
+      this.text = speakable(mdText);
+      pieces = speechPieces(this.text, final).map((t) => ({ text: t, sel: this.sel }));
+    }
     // While streaming, only hand over pieces that can't grow any more.
     const ready = final ? pieces : pieces.slice(0, -1);
-    for (let i = this.taken; i < ready.length; i++) this.queue.push(ready[i]);
+    for (let i = this.taken; i < ready.length; i++) this.items.push(ready[i]);
     this.taken = Math.max(this.taken, ready.length);
     this.final = final;
     this.pump();
   }
-  // Read a ready-made list of pieces (used by Read aloud and click-to-jump).
-  feedPieces(list) { this.queue.push(...list); this.final = true; this.pump(); }
+  // Read a ready-made list of pieces (strings, or {text, sel}).
+  feedPieces(list) { this.items.push(...list.map((x) => (typeof x === "string" ? { text: x, sel: this.sel } : x))); this.final = true; this.pump(); }
   stop() {
-    this.stopped = true; this.queue = [];
+    this.stopped = true; this.items = [];
     if (this.audio) { this.audio.pause(); this.audio = null; }
     if (window.speechSynthesis) speechSynthesis.cancel();
     this.finish();
@@ -1418,56 +1430,94 @@ class Reader {
     if (!this.stopped && this.afterEnd) this.afterEnd();
   }
   pump() {
-    if (this.sel.startsWith("mynah:")) this.prefetch();   // get ready while someone else is still talking
+    if (this.gate && !this.gateOpen) { if (!this.gateWait) this.gateWait = this.gate.then((ok) => { this.gateOpen = ok; if (ok) this.pump(); }); return; }
+    this.prefetch();   // get Mynah working on the next lines (even while someone else is still talking)
     if (this.blockedBy && !this.blockedBy.ended) return;
     if (!this.playing) this.playNext();
   }
   prefetch() {
-    // Make the next two pieces while the current one plays.
-    while (this.fetches.length < 2 && this.queue.length) {
-      const text = this.queue.shift();
-      const p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
-        body: JSON.stringify({ text, voice: this.sel.slice(6), style: voice.style, speed: voice.speed }) })
+    // Make the next two Mynah pieces while the current one plays.
+    let ahead = 0;
+    for (const it of this.items) {
+      if (ahead >= 2) break;
+      if (!it.sel || !it.sel.startsWith("mynah:")) continue;
+      ahead++;
+      if (it.p) continue;
+      it.p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: voice.style, speed: voice.speed }) })
         .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); });
-      p.catch(() => {});
-      this.fetches.push({ text, p });
+      it.p.catch(() => {});
     }
   }
   async playNext() {
-    if (this.stopped || (this.blockedBy && !this.blockedBy.ended)) return;
-    if (this.sel.startsWith("win:")) {
-      if (!this.queue.length) { if (this.final) this.finish(); return; }
-      this.playing = true;
-      const text = this.queue.shift();
-      const u = new SpeechSynthesisUtterance(text);
-      const v = voice.winVoices.find((x) => x.name === this.sel.slice(4));
+    if (this.stopped || (this.blockedBy && !this.blockedBy.ended) || (this.gate && !this.gateOpen)) return;
+    if (!this.items.length) { if (this.final) this.finish(); return; }
+    this.playing = true;
+    const it = this.items.shift();
+    const next = () => { this.playing = false; this.audio = null; this.playNext(); };
+    if (!it.sel) return next();
+    if (it.sel.startsWith("win:")) {
+      if (!window.speechSynthesis) return next();
+      const u = new SpeechSynthesisUtterance(it.text);
+      const v = voice.winVoices.find((x) => x.name === it.sel.slice(4));
       if (v) u.voice = v;
       u.rate = voice.speed;
-      u.onstart = () => highlightPiece(this.key, text);
-      u.onend = u.onerror = () => { this.playing = false; this.playNext(); };
+      u.onstart = () => highlightPiece(this.key, it.text);
+      u.onend = u.onerror = next;
       speechSynthesis.speak(u);
       return;
     }
     this.prefetch();
-    if (!this.fetches.length) { if (this.final) this.finish(); return; }
-    this.playing = true;
-    const { text, p } = this.fetches.shift();
     let blob;
-    try { blob = await p; }
+    try { blob = await it.p; }
     catch (e) { toast(e.message, true); this.stop(); return; }
     if (this.stopped) return;
     const url = URL.createObjectURL(blob);
     this.audio = new Audio(url);
-    const next = () => { URL.revokeObjectURL(url); this.playing = false; this.audio = null; this.playNext(); };
-    this.audio.onended = next; this.audio.onerror = next;
+    const done = () => { URL.revokeObjectURL(url); next(); };
+    this.audio.onended = done; this.audio.onerror = done;
     this.prefetch();
-    highlightPiece(this.key, text);
-    this.audio.play().catch(next);
+    highlightPiece(this.key, it.text);
+    this.audio.play().catch(done);
   }
 }
 
+// ----- scenes: one reply with lines like "[Name] text" for several characters -----
+const SCENE = "__scene__";
+// Split a scene reply into {name, text} lines. Also understands "Name: text" for names in the chat.
+function parseScene(text) {
+  const names = castOf().map(nameOf);
+  const known = (n) => names.find((x) => x.toLowerCase() === n.trim().toLowerCase());
+  const out = [];
+  let cur = null;
+  for (const raw of String(text || "").split("\n")) {
+    let m = raw.match(/^\s*(?:\*\*)?\[([^\]\n]{1,40})\](?:\*\*)?\s*:?\s*(.*)$/);
+    if (!m) { const k = raw.match(/^\s*\**([^:*\n]{1,40}?)\**\s*:\s+(.*)$/); if (k && known(k[1])) m = k; }
+    if (m) { cur = { name: known(m[1]) || m[1].trim(), text: m[2] }; out.push(cur); continue; }
+    if (!cur) { if (!raw.trim()) continue; cur = { name: names[0] || "Assistant", text: "" }; out.push(cur); }
+    cur.text += (cur.text ? "\n" : "") + raw;
+  }
+  for (const g of out) g.text = g.text.replace(/\s+$/, "");
+  return out.filter((g) => g.text.trim() || out.length === 1);
+}
+function idForName(name) { return castOf().find((id) => nameOf(id).toLowerCase() === String(name).toLowerCase()); }
+function voiceForName(name) { const id = idForName(name); return id !== undefined ? voiceForChar(id) : ""; }
+function sceneHTML(m) {
+  const segs = parseScene(m.content || "");
+  return segs.map((g) => {
+    const id = idForName(g.name);
+    return `<div class="scene-line" data-speaker="${esc(g.name)}"><div class="who">${esc(id !== undefined ? emojiOf(id) : "🎭")} ${esc(g.name)}</div><div class="line-text">${md(g.text)}</div></div>`;
+  }).join("");
+}
+
 // Make sure Mynah is running (starts it in the background if needed).
-async function ensureMynah(why) {
+let mynahWait = null, mynahFailedAt = 0;
+function ensureMynah(why) {
+  if (Date.now() - mynahFailedAt < 15000) return Promise.resolve(false);   // just failed: don't try (and complain) again at once
+  if (!mynahWait) mynahWait = ensureMynahNow(why).then((ok) => { if (!ok) mynahFailedAt = Date.now(); return ok; }).finally(() => { mynahWait = null; });
+  return mynahWait;
+}
+async function ensureMynahNow(why) {
   let i = await refreshVoiceInfo();
   if (i && i.running && i.mynah.ready) return true;
   if (!i || (!i.running && !i.canStart)) {
@@ -1485,6 +1535,11 @@ async function ensureMynah(why) {
   voice.starting = false; drawVoicePicker();
   toast("Mynah didn't start in time. Try opening Mynah itself to see what's wrong.", true);
   return false;
+}
+const readyOnce = {};
+function voiceReadyOnce(sel) {
+  if (!readyOnce[sel]) readyOnce[sel] = voiceReady(sel).finally(() => setTimeout(() => delete readyOnce[sel], 2000));
+  return readyOnce[sel];
 }
 // Make sure the chosen voice can speak.
 async function voiceReady(sel) {
@@ -1514,17 +1569,25 @@ function newReader(key, sel, queued) {
   voice.chain.push(r); voice.reader = r; markReading();
   return r;
 }
+// In a scene, the voice of whoever says this line.
+function pieceVoice(el, fallback) {
+  const line = el && el.closest && el.closest(".scene-line");
+  return (line && voiceForName(line.dataset.speaker)) || fallback;
+}
 function voiceForKey(key) {
   const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
-  return m && isGroup() ? voiceForChar(m.char || "") : currentVoice();
+  if (m && m.scene) return voiceForChar(castOf()[0]) || currentVoice();
+  return m && isGroup() && m.char !== undefined ? voiceForChar(m.char || "") : currentVoice();
 }
 async function readMessage(key, text, startAt) {
   if (startAt === undefined && activeReader(key)) { stopReading(); return; }
   const sel = voiceForKey(key);
   if (!(await voiceReady(sel))) return;
   const b = bubbleFor(key);
-  const pieces = b ? domPieces(b).map((p) => p.text) : speechPieces(speakable(text), true);
+  const pieces = b ? domPieces(b).map((p) => ({ text: p.text, sel: pieceVoice(p.el, sel) })) : speechPieces(speakable(text), true);
   voice.hl = null;
+  const others = [...new Set(pieces.map((p) => p.sel).filter((v) => v && v !== sel))];
+  if (others.length) await Promise.all(others.map(voiceReadyOnce));
   newReader(key, sel).feedPieces(pieces.slice(startAt || 0));
 }
 // Click a sentence while it's reading (or Alt+click any time) to read from there.
@@ -1553,11 +1616,16 @@ function jumpRead(key, x, y) {
 async function saveReplyAudio(btn, text, key) {
   const sel = key ? voiceForKey(key) : currentVoice();
   if (!sel) return toast("Pick a voice first (the 🔈 menu at the top of the chat)", true);
-  const pieces = speechPieces(speakable(text), true);
+  const m = key && chat.cur && chat.cur.messages[+String(key).split("-").pop()];
+  let pieces, voicesList = null;
+  if (m && m.scene) {
+    pieces = []; voicesList = [];
+    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) { pieces.push(t); voicesList.push(voiceForName(g.name) || sel); }
+  } else pieces = speechPieces(speakable(text), true);
   if (!pieces.length) return toast("There's nothing to say in that reply", true);
   if (jobFor("voice-save")) return toast("Already saving one. Wait for it to finish.", true);
   const title = (chat.cur && chat.cur.title) || "Chat reply";
-  const j = await act("voice-save", { pieces, voice: sel, style: voice.style, speed: voice.speed, title });
+  const j = await act("voice-save", { pieces, voices: voicesList, voice: sel, style: voice.style, speed: voice.speed, title });
   if (!j) return;
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…';
   const t = setInterval(() => {
@@ -1941,8 +2009,13 @@ function allVoiceIds() {
 }
 // A voice nobody else in the chat is using yet.
 function freeVoice(exceptId) {
-  const used = new Set(castOf().filter((id) => id !== exceptId).map(voiceForChar));
-  return allVoiceIds().find((v) => !used.has(v)) || "";
+  const others = castOf().filter((id) => id !== exceptId).map(voiceForChar).filter(Boolean);
+  const used = new Set(others);
+  // Same kind as the voices already in the chat, so adding someone doesn't suddenly need Mynah.
+  const kind = others.length ? others[0].split(":")[0] : (currentVoice() || "").split(":")[0];
+  const all = allVoiceIds();
+  const pool = kind ? all.filter((v) => v.startsWith(kind + ":")) : all;
+  return pool.find((v) => !used.has(v)) || all.find((v) => !used.has(v)) || "";
 }
 function saveCast() {
   if (chat.cur && chat.cur.id) act("chat-set", { id: chat.cur.id, cast: chat.cur.cast || [], castVoices: chat.cur.castVoices || {} });
@@ -1998,7 +2071,7 @@ function drawCast() {
   bar.innerHTML = `<span class="small muted">In this chat:</span>` + cast.map((id, i) => `<span class="cast-chip">${esc(emojiOf(id))} ${esc(nameOf(id))}
       <select data-castvoice="${esc(id)}" title="${esc(nameOf(id))}'s voice">${voiceOptions(voiceForChar(id), "🔇 No voice")}</select>
       ${i > 0 ? `<button data-uncast="${esc(id)}" title="Remove from this chat">✕</button>` : ""}</span>`).join("") +
-    `<span class="spacer"></span><button class="btn sm" id="castNext" title="Let the next one talk, without you saying anything">⏭ Next</button>`;
+    `<span class="spacer"></span><button class="btn sm" id="castNext" title="Let them keep talking, without you saying anything">⏭ Keep talking</button>`;
   bar.querySelectorAll("[data-castvoice]").forEach((s) => {
     s.value = voiceForChar(s.dataset.castvoice);
     s.onchange = () => {
@@ -2011,27 +2084,14 @@ function drawCast() {
   bar.querySelectorAll("[data-uncast]").forEach((b) => (b.onclick = () => removeFromCast(b.dataset.uncast)));
   const nx = $("#castNext"); if (nx) { nx.disabled = !!chat.streaming; nx.onclick = () => nextTurn(); }
 }
-// Whose turn is it after the last reply?
-function nextSpeaker() {
-  const cast = castOf();
-  const last = [...chat.cur.messages].reverse().find((m) => m.role === "assistant");
-  if (!last) return cast[0];
-  return cast[(cast.indexOf(last.char || "") + 1) % cast.length];
-}
 async function nextTurn() {
   if (chat.streaming || !chat.cur) return;
   if (!S || !S.ollama.running) return toast("Start the AI engine first (Health page)", true);
-  await streamReply(nextSpeaker(), { last: true });
+  await streamReply(undefined, { last: true, cont: true });
 }
 // After you speak: everyone answers, one after another.
-async function runTurns() {
-  const cast = castOf();
-  if (cast.length < 2) return streamReply();
-  for (let i = 0; i < cast.length; i++) {
-    const ok = await streamReply(cast[i], { last: i === cast.length - 1 });
-    if (!ok) break;
-  }
-}
+// (In a group chat one reply holds everyone's lines, as "[Name] …".)
+async function runTurns() { return streamReply(undefined, { last: true }); }
 
 // ----- search, rename, export -----
 let searchTimer = null;
@@ -2133,15 +2193,15 @@ function msgHTML(m, live, key, idx, isLast) {
     return `<div class="msg user" data-msgidx="${idx}"><div class="bubble">${chips ? `<div style="margin-bottom:6px">${chips}</div>` : ""}${pics ? `<div class="msg-imgs">${pics}</div>` : ""}${m.spoken ? '<span class="spoken" title="You said this">🎙</span> ' : ""}${esc(shown)}</div>${tools}</div>`;
   }
   const think = thinkHTML(m, live, key || "");
-  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : md(m.content || "");
+  const body = m.error ? `<div class="banner warn" style="margin:0">${esc(m.error)}</div>` : m.scene ? sceneHTML(m) : md(m.content || "");
   if (!body && !m.error && live) return `<div class="msg assistant">${think}</div>`;
   if (!body && !think) return "";
   const reading = !!activeReader(key);
   const regen = isLast && !m.greeting && !chat.streaming ? `<button class="msg-tool" data-regen title="Get a different answer">↻ Regenerate</button>` : "";
   const tools = !live && (m.content || "").trim() ? `<div class="msg-tools">${m.error ? "" : `<button class="msg-tool ${reading ? "on" : ""}" data-read="${esc(key)}" title="Read aloud. While it reads, click any sentence to jump there (or Alt+click any time).">${reading ? "⏹ Stop" : "🔊 Read aloud"}</button><button class="msg-tool" data-saveaudio="${esc(key)}" title="Save this reply as audio in Documents\\AI Chat Audio">💾 Save audio</button>`}${regen}</div>`
     : !live && m.error && isLast ? `<div class="msg-tools">${regen}</div>` : "";
-  const who = chat.cur && isGroup() ? `<div class="who">${esc(emojiOf(m.char || ""))} ${esc(nameOf(m.char || ""))}</div>` : "";
-  return `<div class="msg assistant" data-msgidx="${idx}">${who}${think}${body ? `<div class="bubble ${live ? "cursor" : ""}">${body}</div>` : ""}${tools}</div>`;
+  const who = chat.cur && isGroup() && !m.scene && m.char !== undefined ? `<div class="who">${esc(emojiOf(m.char || ""))} ${esc(nameOf(m.char || ""))}</div>` : "";
+  return `<div class="msg assistant" data-msgidx="${idx}">${who}${think}${body ? `<div class="bubble ${m.scene ? "scene" : ""} ${live ? "cursor" : ""}">${body}</div>` : ""}${tools}</div>`;
 }
 
 function drawChat() {
@@ -2206,7 +2266,7 @@ async function streamReply(speaker, opts) {
   chat.cur.model = chat.model;
   const curModel = S.models.find((m) => m.name === chat.model);
   const reply = { role: "assistant", content: "", thinking: "", started: Date.now(), noThink: !(curModel && curModel.thinks) };
-  if (group) reply.char = speaker;
+  if (group) { speaker = SCENE; reply.scene = true; }
   chat.cur.messages.push(reply);
   const ctrl = new AbortController();
   chat.streaming = ctrl;
@@ -2215,16 +2275,20 @@ async function streamReply(speaker, opts) {
   let last = 0;
   const replyKey = `c-${chat.cur.id || "new"}-${chat.cur.messages.length - 1}`;
   let reader = null;
-  const sel = group ? voiceForChar(speaker) : currentVoice();
-  if ((voice.auto || talk.on) && sel) {
-    if (!group) stopReading();
-    if (await voiceReady(sel)) reader = newReader(replyKey, sel, group);
+  const voices = group ? [...new Set(castOf().map(voiceForChar).filter(Boolean))] : [currentVoice()].filter(Boolean);
+  if ((voice.auto || talk.on) && voices.length) {
+    stopReading();
+    // Don't hold up the answer while a voice gets ready (Mynah can take a while to start):
+    // the text streams in straight away, and reading starts once the voices are ready.
+    reader = newReader(replyKey, voices[0]);
+    reader.scene = group;
+    reader.gate = Promise.all(voices.map(voiceReadyOnce)).then((oks) => { const ok = oks.some(Boolean); if (!ok) reader.stop(); return ok; });
   }
   drawCast();
   try {
     const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify(Object.assign({ model: chat.model, messages: chat.cur.messages.slice(0, -1), think: chat.think, character: chat.cur.character || "" },
-        group ? { speaker, cast: castOf() } : {})) });
+        group ? { speaker: SCENE, cast: castOf(), continue: !!opts.cont } : {})) });
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await rd.read();
@@ -2249,8 +2313,6 @@ async function streamReply(speaker, opts) {
     if (e.name !== "AbortError") reply.error = "Lost connection to the AI engine.";
   }
   if (!reply.content && !reply.error && ctrl.signal.aborted) reply.content = "_(stopped)_";
-  // Models sometimes start with their own name in a group chat: drop it.
-  if (group) reply.content = reply.content.replace(new RegExp("^\\s*\\**" + nameOf(speaker).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\**\\s*:\\s*", "i"), "");
   chat.streaming = null;
   $("#chatSend").textContent = "Send";
   if (reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
@@ -2290,7 +2352,8 @@ async function regenerate() {
     const last = msgs[msgs.length - 1];
     if (!last || last.role !== "assistant" || last.greeting) return;
     msgs.pop();
-    await streamReply(last.char || "", { last: true });
+    const before = msgs[msgs.length - 1];
+    await streamReply(undefined, { last: true, cont: !before || before.role !== "user" });
     return;
   }
   while (msgs.length && msgs[msgs.length - 1].role === "assistant" && !msgs[msgs.length - 1].greeting) msgs.pop();

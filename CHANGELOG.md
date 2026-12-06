@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.1
+
+- **Group chats work as one scene**: the AI writes everyone's lines in one reply, each line tagged with the speaker's name in [brackets]. The app hides the brackets, shows each line under the character's name, and reads it in that character's voice. One request instead of one per character, so it's faster and the characters really talk to each other. **⏭ Keep talking** lets them carry on without you.
+- **Fixed "stuck thinking"** with Auto-read on: answers no longer wait for a voice (like Mynah) to start. The text comes straight away and reading starts when the voice is ready.
+- A character added to a chat gets a free voice of the same kind as the others (Windows voices stay Windows voices).
+- Save audio for a scene switches voice line by line (with Mynah voices).
+
 ## 1.7.0
 
 **Talking and listening** (needs [Mynah](https://github.com/kefirman9000/mynah) 1.4 for the 🎤 parts)
@@ -12,7 +19,7 @@
 - **Graphics memory**: choose where Mynah runs (Settings → Voice): Auto steps aside when a big AI model needs the room, Graphics card, or Processor. There's also a Free memory button.
 
 **Chat**
-- **Group chats**: press 👥＋ to add more characters to a chat. After you speak, each one answers in turn, in **its own voice** (set in the bar under the top, and picked automatically so they sound different). **⏭ Next** lets them keep talking to each other without you.
+- **Group chats**: press 👥＋ to add more characters to a chat, each with **its own voice** (set in the bar under the top).
 - **Characters**: give the AI a name, instructions it follows for the whole chat (who it is, how it talks, rules it always or never follows), an opening message, and its own model and voice. Comes with four starters, a template and tips. Pick one at the top of the chat, or ⋯ → Edit characters.
 - **↻ Regenerate** the last answer, and **✎ Edit** any of your messages to get a new answer from there.
 - **Search** every chat (words in titles and messages), **rename** chats (✎ in the list, or double-click the title), and **export** a chat as Markdown or print / save it as PDF (⋯ menu).

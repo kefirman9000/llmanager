@@ -29,7 +29,8 @@ type ChatMessage struct {
 	Images   []string `json:"images,omitempty"`   // pictures (base64 JPEG/PNG) for models that can see
 	Greeting bool     `json:"greeting,omitempty"` // a character's opening message
 	Spoken   bool     `json:"spoken,omitempty"`   // you said this with the microphone
-	Char     string   `json:"char,omitempty"`     // which character wrote this reply (group chats)
+	Char     string   `json:"char,omitempty"`     // which character wrote this reply (greetings in group chats)
+	Scene    bool     `json:"scene,omitempty"`    // a group-chat reply: lines like "[Name] text"
 }
 
 type Chat struct {
@@ -127,8 +128,9 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		Messages []ChatMessage `json:"messages"`
 		Think    *bool         `json:"think"`
 		Char     string        `json:"character"`
-		Speaker  *string       `json:"speaker"` // group chats: who answers now ("" = the plain assistant)
-		Cast     []string      `json:"cast"`    // everyone in the group, in order
+		Speaker  *string       `json:"speaker"`  // group chats: "__scene__" (one reply with everyone's lines)
+		Cast     []string      `json:"cast"`     // everyone in the group, in order
+		Continue bool          `json:"continue"` // group chats: keep the scene going without a new message
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
 		http.Error(w, "bad request", 400)
@@ -139,14 +141,15 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		system = ch.systemPrompt()
 	}
 	group := req.Speaker != nil && len(req.Cast) > 1
-	speaker := ""
 	if group {
-		speaker = *req.Speaker
-		system = a.groupPrompt(speaker, req.Cast)
+		system = a.scenePrompt(req.Cast)
 	}
 	msgs := []map[string]any{{"role": "system", "content": system}}
 	if group {
-		msgs = append(msgs, a.groupHistory(speaker, req.Messages)...)
+		msgs = append(msgs, a.sceneHistory(req.Messages)...)
+		if req.Continue || len(msgs) == 1 || msgs[len(msgs)-1]["role"] != "user" {
+			msgs = append(msgs, map[string]any{"role": "user", "content": "(Keep the conversation going: let the characters talk to each other for a little while, then stop at a natural point where the user might want to join in.)"})
+		}
 	}
 	for _, m := range req.Messages {
 		if group {
@@ -473,60 +476,82 @@ func (a *App) speakerName(id string) string {
 	return "Assistant"
 }
 
-// groupPrompt tells the character whose turn it is who else is in the conversation.
-func (a *App) groupPrompt(speaker string, cast []string) string {
-	me := a.speakerName(speaker)
-	base := chatSystemPrompt
-	if ch := a.character(speaker); ch != nil {
-		base = ch.systemPrompt()
-	}
-	var others []string
+// ---------- scenes: one reply that holds every character's lines ----------
+
+const sceneSpeaker = "__scene__"
+
+// scenePrompt asks for a reply written as "[Name] line" for each character,
+// following each one's own instructions.
+func (a *App) scenePrompt(cast []string) string {
+	var b strings.Builder
+	var names []string
+	b.WriteString("You are writing a group conversation between the user and these characters. Play all of them.\n\n")
 	for _, id := range cast {
-		if id != speaker {
-			others = append(others, a.speakerName(id))
+		name := a.speakerName(id)
+		names = append(names, name)
+		b.WriteString("[" + name + "]\n")
+		if ch := a.character(id); ch != nil {
+			if in := strings.TrimSpace(ch.Instructions); in != "" {
+				b.WriteString(in + "\n")
+			}
+			if ch.StayInRole {
+				b.WriteString("(Always stays in character.)\n")
+			}
+		} else {
+			b.WriteString("A friendly, helpful assistant.\n")
 		}
+		b.WriteString("\n")
 	}
-	return base + "\n\nThis is a group conversation between the user and: " + me + " (you), " + strings.Join(others, ", ") + ". " +
-		"Other people's lines are shown as \"Name: what they said\". Reply only as " + me + ", with just your own words: " +
-		"don't start with your name, and never write lines for the user or the others. You can talk to or react to the others by name. Keep it conversational."
+	b.WriteString("How to write your reply (the app depends on this):\n")
+	b.WriteString("- Start every line with the speaker's name in square brackets, then what they say. For example:\n")
+	for i, n := range names {
+		if i > 2 {
+			break
+		}
+		b.WriteString("  [" + n + "] …\n")
+	}
+	b.WriteString("- Only use these names: " + strings.Join(names, ", ") + ". Never write lines for the user.\n")
+	b.WriteString("- Each character follows their own instructions above and keeps their own personality.\n")
+	b.WriteString("- The characters can answer the user, talk to each other, agree or disagree. Not everyone has to speak every time.\n")
+	b.WriteString("- Keep lines natural and fairly short, like real conversation. Usually 2 to 6 lines in total.\n")
+	b.WriteString("- Nothing outside the bracketed lines. Actions can go in *asterisks* inside a line.\n")
+	b.WriteString("- Code, if any, goes in fenced code blocks inside the line of whoever writes it.")
+	return b.String()
 }
 
-// groupHistory shows the conversation from the speaker's side: their own
-// replies are theirs; the user's and other characters' lines are labelled.
-func (a *App) groupHistory(speaker string, in []ChatMessage) []map[string]any {
+// sceneHistory: the user's messages, and earlier replies as "[Name] line" text.
+func (a *App) sceneHistory(in []ChatMessage) []map[string]any {
 	var out []map[string]any
-	push := func(role, content string, images []string) {
-		if n := len(out); n > 0 && out[n-1]["role"] == role && role == "user" && len(images) == 0 {
-			out[n-1]["content"] = out[n-1]["content"].(string) + "\n\n" + content
-			return
+	for _, m := range in {
+		if strings.TrimSpace(m.Content) == "" && len(m.Images) == 0 {
+			continue
 		}
-		m := map[string]any{"role": role, "content": content}
-		if len(images) > 0 {
-			imgs := make([]string, 0, len(images))
-			for _, im := range images {
+		role, content := m.Role, m.Content
+		switch {
+		case m.Role == "user":
+		case m.Role == "assistant" && m.Scene:
+		case m.Role == "assistant":
+			// A greeting or an older one-character reply: tag it with its speaker.
+			content = "[" + a.speakerName(m.Char) + "] " + m.Content
+		default:
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1]["role"] == role && len(m.Images) == 0 {
+			out[n-1]["content"] = out[n-1]["content"].(string) + "\n" + content
+			continue
+		}
+		mm := map[string]any{"role": role, "content": content}
+		if len(m.Images) > 0 {
+			imgs := make([]string, 0, len(m.Images))
+			for _, im := range m.Images {
 				if i := strings.Index(im, "base64,"); i >= 0 {
 					im = im[i+7:]
 				}
 				imgs = append(imgs, im)
 			}
-			m["images"] = imgs
+			mm["images"] = imgs
 		}
-		out = append(out, m)
-	}
-	for _, m := range in {
-		if strings.TrimSpace(m.Content) == "" && len(m.Images) == 0 {
-			continue
-		}
-		switch m.Role {
-		case "user":
-			push("user", "User: "+m.Content, m.Images)
-		case "assistant":
-			if m.Char == speaker {
-				push("assistant", m.Content, nil)
-			} else {
-				push("user", a.speakerName(m.Char)+": "+m.Content, nil)
-			}
-		}
+		out = append(out, mm)
 	}
 	return out
 }

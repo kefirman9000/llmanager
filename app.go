@@ -730,8 +730,16 @@ func (a *App) action(req map[string]any) (any, error) {
 			speed = 1
 		}
 		sel, style, title := str(req, "voice"), str(req, "style"), str(req, "title")
+		// Scenes: a voice for each piece (whoever says that line).
+		var voices []string
+		if arr, ok := req["voices"].([]any); ok && len(arr) == len(pieces) {
+			for _, x := range arr {
+				v, _ := x.(string)
+				voices = append(voices, v)
+			}
+		}
 		return a.jobs.start("voice-save", "", "Saving the reply as audio", func(h *jobHandle) error {
-			return a.saveSpeech(h, pieces, sel, style, speed, title)
+			return a.saveSpeech(h, pieces, voices, sel, style, speed, title)
 		}), nil
 
 	case "mynah-find":

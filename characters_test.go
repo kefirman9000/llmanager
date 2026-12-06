@@ -59,20 +59,21 @@ func TestSearchAndExport(t *testing.T) {
 	}
 }
 
-func TestGroupHistory(t *testing.T) {
+func TestScene(t *testing.T) {
 	a := &App{dataDir: t.TempDir()}
-	jack, _ := a.saveCharacter(Character{Name: "Jack", Instructions: "Pirate."})
-	in := []ChatMessage{
+	jack, _ := a.saveCharacter(Character{Name: "Jack", Instructions: "Talks like a pirate."})
+	p := a.scenePrompt([]string{"", jack.ID})
+	for _, want := range []string{"[Jack]", "[Assistant]", "Talks like a pirate.", "square brackets", "Never write lines for the user"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("scene prompt is missing %q", want)
+		}
+	}
+	h := a.sceneHistory([]ChatMessage{
+		{Role: "assistant", Char: jack.ID, Content: "Ahoy!", Greeting: true},
 		{Role: "user", Content: "Hi both"},
-		{Role: "assistant", Char: "", Content: "Hello!"},
-		{Role: "assistant", Char: jack.ID, Content: "Ahoy!"},
-	}
-	h := a.groupHistory(jack.ID, in)
-	if len(h) != 2 || h[0]["role"] != "user" || !strings.Contains(h[0]["content"].(string), "Assistant: Hello!") || h[1]["role"] != "assistant" {
-		t.Fatalf("history from Jack's side is wrong: %+v", h)
-	}
-	p := a.groupPrompt(jack.ID, []string{"", jack.ID})
-	if !strings.Contains(p, "Reply only as Jack") || !strings.Contains(p, "Assistant") {
-		t.Errorf("group prompt: %s", p)
+		{Role: "assistant", Scene: true, Content: "[Assistant] Hello!\n[Jack] Arr."},
+	})
+	if len(h) != 3 || h[0]["content"] != "[Jack] Ahoy!" || h[1]["role"] != "user" || h[2]["content"] != "[Assistant] Hello!\n[Jack] Arr." {
+		t.Fatalf("scene history is wrong: %+v", h)
 	}
 }

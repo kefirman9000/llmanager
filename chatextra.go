@@ -116,6 +116,8 @@ func chatExportDir() string {
 	return filepath.Join(docs, "AI Chat Exports")
 }
 
+var sceneTagRe = regexp.MustCompile(`(?m)^\s*\[([^\]\n]{1,40})\]\s*:?\s*`)
+
 var fileListRe = regexp.MustCompile("^(File: [^\\n]*\\n```[\\s\\S]*?```\\n\\n)+")
 
 // chatMarkdown writes the chat as a readable Markdown document.
@@ -151,6 +153,11 @@ func (a *App) chatMarkdown(c *Chat) string {
 			}
 			if len(c.Cast) > 0 {
 				name = a.speakerName(m.Char)
+			}
+			if m.Scene {
+				// "[Name] line" -> "**Name:** line"
+				b.WriteString(sceneTagRe.ReplaceAllString(strings.TrimSpace(m.Content), "**$1:** ") + "\n\n")
+				break
 			}
 			b.WriteString("**" + name + "**\n\n" + strings.TrimSpace(m.Content) + "\n\n")
 		}
