@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.4
+
+- **Characters that stay in character**:
+  - **Example lines**: a new field in the character editor. Write a few lines exactly the way the character talks. Showing works better than describing. The starter characters now come with some.
+  - **Quick reminder**: a few words repeated quietly before every reply, so a character doesn't drift in long chats. If you leave it empty, it's taken from the instructions. In group chats it also repeats the [Name] format.
+  - **Automatic redo**: if a reply says "as an AI…" or a group reply loses the character names, it's thrown away and redone once with a firmer reminder. A small note tells you when this happens.
+
 ## 1.8.3
 
 - **No more silent "Starting voice…"**: while Mynah starts, you see what it's doing (for example "Downloading Chatterbox Turbo (first time only, about 2 GB)…") next to the voice menu and in Settings → Voice. Downloads get up to 30 minutes instead of 3.

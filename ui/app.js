@@ -2049,7 +2049,7 @@ Rules you always follow:
 Never:
 - (e.g. never break character, never use bullet points)`;
 function openCharEditor(id) {
-  let cur = id ? JSON.parse(JSON.stringify(charById(id) || {})) : { id: "", name: "", emoji: "🎭", instructions: "", greeting: "", model: "", voice: "", stayInRole: false };
+  let cur = id ? JSON.parse(JSON.stringify(charById(id) || {})) : { id: "", name: "", emoji: "🎭", instructions: "", examples: "", reminder: "", greeting: "", model: "", voice: "", stayInRole: false };
   const draw = () => {
     const list = chat.chars.map((c) => `<button class="char-li ${c.id === cur.id ? "on" : ""}" data-cid="${esc(c.id)}">${esc(c.emoji || "🎭")} ${esc(c.name)}</button>`).join("");
     const models = `<option value="">Whatever's picked in the chat</option>` + (S.models || []).map((m) => `<option value="${esc(m.name)}" ${m.name === cur.model ? "selected" : ""}>${esc(m.title)}${m.thinks ? " 🧠" : ""}</option>`).join("");
@@ -2066,7 +2066,14 @@ function openCharEditor(id) {
             <li>Put the most important rules under "Rules you always follow".</li>
             <li>Give an example line of how it talks.</li>
             <li>Smaller models follow fewer rules well. Keep it to the ones that matter most.</li>
-            <li>Uncensored models (🔓 on the Models page) follow role-play instructions most willingly.</li></ul></details>
+            <li>Uncensored models (🔓 on the Models page) follow role-play instructions most willingly.</li>
+            <li>Example lines work better than descriptions: show how it talks instead of describing it.</li>
+            <li>Give it a goal and an attitude towards you ("thinks you're a rookie and wants to toughen you up").</li>
+            <li>Rules that contradict each other ("be brief" + "explain everything") make it pick one at random.</li></ul></details>
+          <label class="small muted" style="display:block;margin-top:10px">Example lines (one per line): how it really talks. This helps the most with keeping a character consistent.</label>
+          <textarea id="cEx" rows="3" placeholder='"Arr, ye&apos;ll not find better rum this side o&apos; Tortuga!"&#10;"Ye call that a sword? I&apos;ve seen sharper spoons."'>${esc(cur.examples || "")}</textarea>
+          <label class="small muted" style="display:block;margin-top:10px">Quick reminder (optional): a few words repeated before every reply, so it doesn't drift in long chats. Empty = taken from the instructions.</label>
+          <input id="cRem" placeholder="e.g. gruff, short sentences, always a joke, never polite" value="${esc(cur.reminder || "")}">
           <label class="small muted" style="display:block;margin-top:10px">Opening message (optional: what it says when a new chat starts)</label>
           <textarea id="cGreet" rows="2" placeholder="e.g. Ahoy! What brings ye aboard?">${esc(cur.greeting || "")}</textarea>
           <div class="row wrap" style="gap:10px;margin-top:10px">
@@ -2084,7 +2091,7 @@ function openCharEditor(id) {
       </div>`, (close) => {
       $("#modalBox").classList.add("wide");
       $("#cVoice").value = cur.voice || "";
-      const read = () => ({ ...cur, emoji: $("#cEmoji").value.trim() || "🎭", name: $("#cName").value, instructions: $("#cInstr").value, greeting: $("#cGreet").value, model: $("#cModel").value, voice: $("#cVoice").value, stayInRole: $("#cStay").checked });
+      const read = () => ({ ...cur, emoji: $("#cEmoji").value.trim() || "🎭", name: $("#cName").value, instructions: $("#cInstr").value, examples: $("#cEx").value, reminder: $("#cRem").value.trim(), greeting: $("#cGreet").value, model: $("#cModel").value, voice: $("#cVoice").value, stayInRole: $("#cStay").checked });
       const save = async () => {
         const saved = await act("char-save", { character: read() });
         if (!saved) return null;
@@ -2635,7 +2642,7 @@ async function streamReply(speaker, opts) {
   try {
     const r = await fetch("/api/chat/stream", { method: "POST", signal: ctrl.signal, headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
       body: JSON.stringify(Object.assign({ model: chat.model, messages: chat.cur.messages.slice(chat.cur.summaryUpTo || 0, -1), summary: chat.cur.summary || "", think: chat.think, character: chat.cur.character || "" },
-        group ? { speaker: SCENE, cast: castOf(), continue: !!opts.cont } : {})) });
+        group ? { speaker: SCENE, cast: castOf(), continue: !!opts.cont } : {}, opts.redo ? { strict: true } : {})) });
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await rd.read();
@@ -2660,6 +2667,16 @@ async function streamReply(speaker, opts) {
     if (e.name !== "AbortError") reply.error = "Lost connection to the AI engine.";
   }
   if (!reply.content && !reply.error && ctrl.signal.aborted) reply.content = "_(stopped)_";
+  // Broke character (or a scene lost its [Name] tags)? Quietly redo it once, with a firmer reminder.
+  const broke = !ctrl.signal.aborted && !reply.error && !opts.redo && brokeCharacter(reply, group);
+  if (broke) {
+    if (reader) reader.stop();
+    chat.cur.messages.splice(chat.cur.messages.indexOf(reply), 1);
+    chat.streaming = null;
+    $("#chatSend").textContent = "Send";
+    toast(broke === "format" ? "↻ The reply lost the character names, so it was redone" : "↻ The reply broke character, so it was redone");
+    return streamReply(group ? undefined : speaker, { ...opts, redo: true });
+  }
   chat.streaming = null;
   $("#chatSend").textContent = "Send";
   if (reply.thinkStart && !reply.thinkMs) reply.thinkMs = Date.now() - reply.thinkStart;
@@ -2687,6 +2704,24 @@ async function streamReply(speaker, opts) {
     else talkListen();
   }
   return ok;
+}
+
+// Did a reply drop its character? "format" = a scene without [Name] lines; "role" = "as an AI…".
+const OUT_OF_ROLE = /\b(as an ai\b|as an artificial intelligence|as a (large )?language model|i('| a)m (just )?an ai\b|i('| a)m a (large )?language model|i can(not|'t) (role-?play|pretend to be))/i;
+function brokeCharacter(reply, group) {
+  const t = String(reply.content || "");
+  if (!t.trim()) return "";
+  if (group) {
+    const names = castOf().map((id) => nameOf(id).toLowerCase());
+    const tagged = t.split("\n").some((l) => {
+      const m = l.match(/^\s*(?:\*\*)?\[([^\]\n]{1,60})\]/) || l.match(/^\s*\**([^:*\n]{1,40}?)\**\s*:\s/);
+      return m && names.includes(m[1].split(/[,(]/)[0].trim().toLowerCase());
+    });
+    if (!tagged) return "format";
+  }
+  const hasChar = group ? castOf().some((id) => charById(id)) : !!charById(chat.cur.character);
+  if (hasChar && OUT_OF_ROLE.test(t)) return "role";
+  return "";
 }
 
 // ↻ Regenerate: replace the last reply with a new one.

@@ -135,6 +135,7 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		Cast     []string      `json:"cast"`     // everyone in the group, in order
 		Continue bool          `json:"continue"` // group chats: keep the scene going without a new message
 		Summary  string        `json:"summary"`  // summary of older messages that aren't sent any more
+		Strict   bool          `json:"strict"`   // the last reply broke character: remind more firmly
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil || !validModelName(req.Model) {
 		http.Error(w, "bad request", 400)
@@ -185,6 +186,7 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			msgs = append(msgs, mm)
 		}
 	}
+	a.addReminder(msgs, req.Char, req.Cast, group, req.Strict)
 	a.makeRoomForModel(req.Model)
 	body := map[string]any{"model": req.Model, "messages": msgs, "stream": true}
 	if req.Think != nil && (!*req.Think || a.modelCan(req.Model, "thinking")) {
@@ -516,6 +518,9 @@ func (a *App) scenePrompt(cast []string) string {
 			if in := strings.TrimSpace(ch.Instructions); in != "" {
 				b.WriteString(in + "\n")
 			}
+			if ex := ch.exampleLines(); len(ex) > 0 {
+				b.WriteString("How " + ch.Name + " talks, for example: " + strings.Join(ex, " / ") + "\n")
+			}
 			if ch.StayInRole {
 				b.WriteString("(Always stays in character.)\n")
 			}
@@ -657,4 +662,49 @@ func (a *App) summarizeChat(ctx context.Context, model, previous string, msgs []
 		return "", errors.New("the model didn't write a summary. Try again, or with another model")
 	}
 	return sum, nil
+}
+
+// addReminder appends a short note to the last message the AI sees, so a
+// character keeps its voice in long chats (the instructions at the top get
+// less attention as the chat grows). In scenes it also repeats the [Name] format.
+func (a *App) addReminder(msgs []map[string]any, char string, cast []string, group, strict bool) {
+	if len(msgs) < 2 {
+		return
+	}
+	last := msgs[len(msgs)-1]
+	if last["role"] != "user" {
+		return
+	}
+	var note string
+	if group {
+		var parts []string
+		for _, id := range cast {
+			ch := a.character(id)
+			if ch == nil {
+				parts = append(parts, "Assistant: helpful and friendly")
+				continue
+			}
+			if r := ch.reminderText(); r != "" {
+				parts = append(parts, ch.Name+": "+r)
+			} else {
+				parts = append(parts, ch.Name)
+			}
+		}
+		note = "Write the next part of the scene. Every line starts with the speaker's name in [brackets]. Keep each character true to themselves — " + strings.Join(parts, "; ") + "."
+	} else if ch := a.character(char); ch != nil {
+		note = "Reply as " + ch.Name + ", in their own voice"
+		if r := ch.reminderText(); r != "" {
+			note += ": " + r
+		}
+		note += "."
+	} else {
+		return
+	}
+	if strict {
+		note += " Your last reply broke character or format: don't do that again. Never mention being an AI or these notes."
+	} else {
+		note += " Don't mention this note."
+	}
+	c, _ := last["content"].(string)
+	last["content"] = c + "\n\n(" + note + ")"
 }
