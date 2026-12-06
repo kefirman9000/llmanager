@@ -1322,31 +1322,66 @@ function speakable(mdText) {
   const fences = (t.match(/```/g) || []).length;
   if (fences % 2) t = t.slice(0, t.lastIndexOf("```"));         // a code block still streaming in
   t = t.replace(/```[\s\S]*?```/g, " (code shown on screen.) ")
-    .replace(/^\s*\|.*\|\s*$/gm, " ")                              // tables
+    .replace(/^[ \t]*\|.*\|[ \t]*$/gm, " ")                              // tables
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
-    .replace(/^\s{0,3}#{1,6}\s+(.*)$/gm, "$1.")
-    .replace(/^\s*[-*+]\s+/gm, "")
-    .replace(/^\s*>\s?/gm, "")
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+(.*)$/gm, "$1.")
+    .replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/gm, "")
+    .replace(/^[ \t]*>[ \t]?/gm, "")
     .replace(/(\*\*|__|\*|_|~~)(?=\S)([^*_~\n]+?)\1/g, "$2")
     .replace(/https?:\/\/\S+/g, "a link")
-    .replace(/[#*_~>|]/g, " ");
-  return t.replace(/\s+/g, " ").trim();
+    .replace(/[#*_~>|]/g, " ")
+    .replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, "");
+  // Each line (list item, heading, short line) gets its own little stop instead of running into the next.
+  t = t.split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim()).map((l) => (l && !/[.!?…:;,"')\]]$/.test(l) ? l + "." : l)).join("\n");
+  // Blank lines = new paragraph (a longer pause); single line breaks just join.
+  return t.replace(/\n\s*\n/g, "\uE000").replace(/\s+/g, " ").replace(/\s*\uE000[\s\uE000]*/g, "\n\n").trim();
 }
 const SENT_RE = /[^.!?…]+(?:[.!?…]+["')\]]*|$)/g;
-// Sentences grouped into pieces of up to ~220 characters. The first piece is a
-// single sentence, so speaking starts as soon as possible.
-function speechPieces(text, final) {
-  const sents = text.match(SENT_RE) || [];
-  let done = sents.map((s) => s.trim()).filter(Boolean);
-  if (!final && done.length && !/[.!?…]["')\]]*$/.test(done[done.length - 1])) done = done.slice(0, -1);
+// Words whose full stop doesn't end the sentence ("Dr. Smith", "e.g. this").
+const ABBR_END = /(?:^|[\s(])(?:mr|mrs|ms|dr|prof|st|jr|sr|vs|e\.g|i\.e|approx|no|fig|u\.s|u\.k|a\.m|p\.m|[a-z])\.$/i;
+// Split into sentences, without cutting "3.5", "Dr. Smith", "e.g. this" or "wait... what".
+function sentences(text) {
   const out = [];
-  for (const s of done) {
-    if (out.length > 1 && out[out.length - 1].length + s.length < 220) out[out.length - 1] += " " + s;
+  for (const s of String(text || "").match(SENT_RE) || []) {
+    const prev = out[out.length - 1], next = s.trimStart();
+    if (prev && ((/\d\.$/.test(prev) && /^\d/.test(s)) || ABBR_END.test(prev.trimEnd()) || /^[a-z0-9,;:)]/.test(next))) out[out.length - 1] = prev + s;
     else out.push(s);
   }
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+// Sentences grouped into pieces of up to ~220 characters. The first piece is a
+// single sentence, so speaking starts as soon as possible (but very short ones like
+// "Sure!" are joined to the next, which sounds much more natural).
+// A piece ending a paragraph ends in "\n", for a longer pause after it.
+function speechPieces(text, final) {
+  const paras = String(text || "").split(/\n{2,}/);
+  const out = [];
+  paras.forEach((para, pi) => {
+    let done = sentences(para);
+    const lastPara = pi === paras.length - 1;
+    if (!final && lastPara && done.length && !/[.!?…]["')\]]*$/.test(done[done.length - 1])) done = done.slice(0, -1);
+    let first = true;
+    for (const s of done) {
+      const last = out[out.length - 1];
+      const joinable = last !== undefined && !first && !last.endsWith("\n");
+      if (joinable && (last.length < 28 || (out.length > 1 && last.length + s.length < 220))) out[out.length - 1] += " " + s;
+      else out.push(s);
+      first = false;
+    }
+    if (!lastPara && out.length && done.length) out[out.length - 1] += "\n";
+  });
   return out;
+}
+// How long to wait after a piece before the next one, like a person reading aloud.
+// (Mynah already leaves ~0.1 s around each clip.)
+function pauseAfter(it, next) {
+  const t = String(it.text || "");
+  let p = /…["')\]]*\s*$/.test(t) ? 0.38 : /\?["')\]]*\s*$/.test(t) ? 0.26 : /[.!]["')\]]*\s*$/.test(t) ? 0.18 : /[:;]\s*$/.test(t) ? 0.16 : 0.08;
+  if (/\n$/.test(t)) p += 0.25;                                  // end of a paragraph
+  if (next && next.sel !== it.sel) p += 0.15;                     // someone else speaks next
+  return Math.max(0, p / Math.max(0.5, voice.speed || 1));
 }
 
 // ----- following along: highlight the sentence being read -----
@@ -1414,11 +1449,13 @@ function domPieces(bubble) {
     if (el.classList.contains("codeblock")) { out.push({ text: "(code shown on screen.)", el }); continue; }
     const text = elText(el).replace(/\s+/g, " ").trim();
     if (!text) continue;
-    for (const s of (text.match(SENT_RE) || []).map((x) => x.trim()).filter(Boolean)) {
+    for (const s of sentences(text)) {
       const last = out[out.length - 1];
-      if (out.length > 1 && last.el === el && last.text.length + s.length < 220) last.text += " " + s;
+      if (last && last.el === el && (last.text.length < 28 || (out.length > 1 && last.text.length + s.length < 220))) last.text += " " + s;
       else out.push({ text: s, el });
     }
+    const last = out[out.length - 1];
+    if (last && last.el === el && /^(P|H\d)$/.test(el.tagName)) last.text += "\n";
   }
   return out;
 }
@@ -1455,7 +1492,7 @@ class Reader {
   // Read a ready-made list of pieces (strings, or {text, sel}).
   feedPieces(list) { this.items.push(...list.map((x) => (typeof x === "string" ? { text: x, sel: this.sel } : x))); this.final = true; this.pump(); }
   stop() {
-    this.stopped = true; this.items = [];
+    this.stopped = true; this.items = []; clearTimeout(this.gapT);
     if (this.audio) { this.audio.pause(); this.audio = null; }
     if (window.speechSynthesis) speechSynthesis.cancel();
     this.finish();
@@ -1484,7 +1521,11 @@ class Reader {
       if (it.p) continue;
       it.p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
         body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
-        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); });
+        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); })
+        .then((blob) => {  // decode it ahead of time, so it starts the instant the last one ends
+          const url = URL.createObjectURL(blob), a = new Audio(); a.preload = "auto"; a.src = url;
+          return { url, audio: a };
+        });
       it.p.catch(() => {});
     }
   }
@@ -1493,7 +1534,11 @@ class Reader {
     if (!this.items.length) { if (this.final) this.finish(); return; }
     this.playing = true;
     const it = this.items.shift();
-    const next = () => { this.playing = false; this.audio = null; this.playNext(); };
+    const next = (gap) => {
+      this.audio = null;
+      const go = () => { this.playing = false; this.playNext(); };
+      if (gap > 0.01 && !this.stopped) { clearTimeout(this.gapT); this.gapT = setTimeout(go, gap * 1000); } else go();
+    };
     if (!it.sel) return next();
     if (it.sel.startsWith("win:")) {
       if (!window.speechSynthesis) return next();
@@ -1506,18 +1551,19 @@ class Reader {
       const tweak = { Calm: [0.92, 0.95], Expressive: [1.05, 1.08], "Very dramatic": [1.1, 1.15] }[it.style] || [1, 1];
       u.rate = voice.speed * tweak[0]; u.pitch = tweak[1];
       u.onstart = () => highlightPiece(this.key, it.text);
-      u.onend = u.onerror = next;
+      u.onend = u.onerror = () => next(0.05);
       speechSynthesis.speak(u);
       return;
     }
     this.prefetch();
-    let blob;
-    try { blob = await it.p; }
+    let got;
+    try { got = await it.p; }
     catch (e) { toast(e.message, true); this.stop(); return; }
-    if (this.stopped) return;
-    const url = URL.createObjectURL(blob);
-    this.audio = new Audio(url);
-    const done = () => { URL.revokeObjectURL(url); next(); };
+    if (this.stopped) { URL.revokeObjectURL(got.url); return; }
+    const url = got.url;
+    this.audio = got.audio;
+    let fin = false;
+    const done = () => { if (fin) return; fin = true; URL.revokeObjectURL(url); next(pauseAfter(it, this.items[0])); };
     this.audio.onended = done; this.audio.onerror = done;
     this.prefetch();
     highlightPiece(this.key, it.text);

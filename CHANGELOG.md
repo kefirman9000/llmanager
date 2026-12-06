@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.8.5
+
+- **More natural reading aloud**:
+  - Sentences no longer get cut in the wrong place ("3.5", "Dr. Smith", "e.g. this", "wait… what"). Very short sentences like "Sure!" are joined to the next one, so they don't sound clipped.
+  - List items and headings each get a small stop instead of running together. A new paragraph gets a longer pause, and so does a change of speaker in a group chat.
+  - Pauses follow the punctuation, the way a person reads: longer after a question or "…", shorter after a comma. Each line is loaded ahead of time, so there are no random gaps between them. Saved audio files use the same pauses.
+  - Emojis aren't read out.
+  - With **Mynah 1.5.5**, numbers, money, times, years and abbreviations are also spoken naturally ("$3.50" is read as "three dollars and fifty cents"), and every line is at the same volume.
+
 ## 1.8.4
 
 - **Characters that stay in character**:

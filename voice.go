@@ -568,8 +568,14 @@ func (a *App) saveSpeech(h *jobHandle, pieces, voices, styles []string, voiceSel
 			if rate == 0 {
 				rate, ch, bits = rr, cc, bb
 			}
-			if len(all) > 0 {
-				all = append(all, make([]byte, rate*ch*bits/8/4)...) // quarter-second pause
+			if i > 0 {
+				prevVoice := voiceSel
+				if voices != nil {
+					prevVoice = voices[i-1]
+				}
+				gap := pauseAfter(pieces[i-1], prevVoice != v, speed)
+				n := int(float64(rate)*gap) * ch * bits / 8
+				all = append(all, make([]byte, n)...)
 			}
 			all = append(all, pcm...)
 		}
@@ -797,4 +803,33 @@ func (a *App) soundTagsLive() (bool, []string) {
 		return true, []string{"laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"}
 	}
 	return false, nil
+}
+
+// pauseAfter: the silence after a spoken piece, by how it ends, the same as
+// when reading aloud in the chat (Mynah already leaves ~0.1 s around each clip).
+func pauseAfter(piece string, newSpeaker bool, speed float64) float64 {
+	t := strings.TrimRight(piece, " \t\"')]")
+	para := strings.HasSuffix(strings.TrimRight(piece, " \t"), "\n")
+	t = strings.TrimRight(t, "\n \"')]")
+	p := 0.08
+	switch {
+	case strings.HasSuffix(t, "…") || strings.HasSuffix(t, "..."):
+		p = 0.38
+	case strings.HasSuffix(t, "?"):
+		p = 0.26
+	case strings.HasSuffix(t, ".") || strings.HasSuffix(t, "!"):
+		p = 0.18
+	case strings.HasSuffix(t, ":") || strings.HasSuffix(t, ";"):
+		p = 0.16
+	}
+	if para {
+		p += 0.25
+	}
+	if newSpeaker {
+		p += 0.15
+	}
+	if speed < 0.5 {
+		speed = 1
+	}
+	return p / speed
 }
