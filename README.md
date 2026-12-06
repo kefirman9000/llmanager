@@ -33,7 +33,8 @@ in and restarts. Your projects, chats and settings are kept, and the previous ve
 `.old` until the next start.
 
 If the app ever doesn't offer an update, double-click **`Update.bat`** (it's in the Windows zip and in this
-repository). It downloads the newest release, checks it, closes the app, swaps it in and starts it again.
+repository). It just starts the app with `--update`: the app checks GitHub right away, downloads and
+checks the new version, swaps it in and restarts. (You can also run `LocalAICodingManager.exe --update`.)
 
 ### Publishing a release
 

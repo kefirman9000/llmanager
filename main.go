@@ -31,7 +31,7 @@ const (
 
 // appVersion is set by the release build from the Git tag
 // (-ldflags "-X main.appVersion=1.5.0").
-var appVersion = "1.6.1"
+var appVersion = "1.6.2"
 
 //go:embed ui
 var uiFS embed.FS
@@ -44,6 +44,7 @@ func main() {
 	noWindow := flag.Bool("no-window", false, "don't open a window (for testing)")
 	port := flag.Int("port", fixedPort, "local port for the UI")
 	afterUpdate := flag.Bool("after-update", false, "started by an update: wait for the old version to close")
+	updateFlag := flag.Bool("update", false, "check for a new version now and install it (used by Update.bat)")
 	flag.Parse()
 	cleanupOldUpdate()
 
@@ -77,6 +78,16 @@ func main() {
 				req, _ = http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/api/action", *port), bytes.NewReader(b))
 				req.Header.Set("Content-Type", "application/json")
 			} else {
+				if *updateFlag {
+					// Ask the running copy to update itself, then show its window.
+					ureq, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/api/action", *port), strings.NewReader(`{"action":"update-now"}`))
+					ureq.Header.Set("Content-Type", "application/json")
+					ureq.Header.Set("X-AICM-Token", strings.TrimSpace(string(tok)))
+					uc := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+					if resp, e := uc.Do(ureq); e == nil {
+						resp.Body.Close()
+					}
+				}
 				req, _ = http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/api/show", *port), nil)
 			}
 			req.Header.Set("X-AICM-Token", strings.TrimSpace(string(tok)))
@@ -135,6 +146,9 @@ func main() {
 	}
 	if *afterUpdate {
 		app.jobs.log("ok", "Updated to version %s", appVersion)
+	}
+	if *updateFlag {
+		go app.updateNow()
 	}
 	app.jobs.log("info", "%s %s started", appName, appVersion)
 

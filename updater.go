@@ -198,6 +198,28 @@ func (a *App) checkUpdateIfStale(maxAge time.Duration) {
 	_, _ = a.checkUpdate(ctx)
 }
 
+// updateNow is what Update.bat (--update) asks for: check right away, and
+// install the newest version if there is one. Progress shows in the window.
+func (a *App) updateNow() {
+	if j := a.jobs.running("app-update", ""); j != nil {
+		return
+	}
+	a.pendingPage.Store("settings")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	u, err := a.checkUpdate(ctx)
+	cancel()
+	switch {
+	case err != nil:
+		a.jobs.log("error", "Couldn't check for updates: %v", err)
+		notify(appName, "Couldn't check for updates: "+err.Error())
+	case !u.Available:
+		a.jobs.log("ok", "You have the newest version (%s)", appVersion)
+		notify(appName, "You already have the newest version ("+appVersion+").")
+	default:
+		a.jobs.start("app-update", "", "Updating the app", a.installUpdate)
+	}
+}
+
 // cleanupOldUpdate removes the previous version left behind by an update.
 func cleanupOldUpdate() {
 	if exe, err := os.Executable(); err == nil {
@@ -356,6 +378,9 @@ func (a *App) updateAction(act string, req map[string]any) (any, error) {
 		return a.checkUpdate(ctx)
 	case "update-install":
 		return a.jobs.start("app-update", "", "Updating the app", a.installUpdate), nil
+	case "update-now":
+		go a.updateNow()
+		return nil, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", act)
 }

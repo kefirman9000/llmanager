@@ -119,6 +119,10 @@ async function refresh() {
       api("/api/action", { action: "clear-pending", notice: true }).catch(() => {});
       confirmRiskyFolder(S.notice.reason, S.notice.path).then(() => (ui.noticeShown = false));
     }
+    if (S.pendingPage === "settings" && !S.pendingOpen) {
+      api("/api/action", { action: "clear-pending" }).catch(() => {});
+      go("settings");
+    }
     if (S.pendingOpen) {
       ui.project = S.pendingOpen; localStorage.setItem("proj", ui.project);
       api("/api/action", { action: "clear-pending" }).catch(() => {});

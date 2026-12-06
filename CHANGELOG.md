@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.2
+
+- **Update.bat no longer trips antivirus**: it now just starts the app with `--update`, and the app updates itself (download, checksum check, swap, restart) the same way the Update button does.
+- `LocalAICodingManager.exe --update` checks for a new version right away and installs it.
+
 ## 1.6.1
 
 - **Opening a newer version now takes over**: if an older version is still running (for example in the tray), the new one closes it and updates the installed copy, instead of just showing the old window.

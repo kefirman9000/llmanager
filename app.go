@@ -944,7 +944,7 @@ func (a *App) action(req map[string]any) (any, error) {
 		}
 		return nil, err
 
-	case "update-check", "update-install":
+	case "update-check", "update-install", "update-now":
 		return a.updateAction(act, req)
 
 	case "bench-tasks", "bench-start", "bench-state", "bench-stop", "bench-history", "bench-transcript":
