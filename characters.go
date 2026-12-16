@@ -25,6 +25,7 @@ type Character struct {
 	StayInRole   bool      `json:"stayInRole"`         // never drop the character
 	Examples     string    `json:"examples,omitempty"` // sample lines of how they talk (one per line)
 	Reminder     string    `json:"reminder,omitempty"` // a short reminder repeated before every reply
+	FX           string    `json:"fx,omitempty"`       // voice effect from the Sound board (JSON: preset name + slider values)
 	Updated      time.Time `json:"updated"`
 }
 
@@ -145,6 +146,9 @@ func (a *App) saveCharacter(c Character) (Character, error) {
 	}
 	if c.Emoji == "" {
 		c.Emoji = "🎭"
+	}
+	if len(c.FX) > 2000 || (c.FX != "" && !json.Valid([]byte(c.FX))) {
+		c.FX = ""
 	}
 	c.Updated = time.Now()
 	cs := a.loadCharacters()

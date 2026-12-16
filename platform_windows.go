@@ -860,7 +860,8 @@ func openAppWindow(url, dataDir string) error {
 		if fileExists(b) {
 			c := exec.Command(b, "--app="+url, "--user-data-dir="+filepath.Join(dataDir, "window"),
 				"--window-size=1200,820", "--no-first-run", "--no-default-browser-check",
-				"--disable-features=Translate,msEdgeSidebarV2,msHubApps", "--disable-sync")
+				"--disable-features=Translate,msEdgeSidebarV2,msHubApps", "--disable-sync",
+				"--autoplay-policy=no-user-gesture-required") // the app's own window: sounds and read-aloud may start by themselves
 			if err := c.Start(); err == nil {
 				go c.Wait()
 				return nil

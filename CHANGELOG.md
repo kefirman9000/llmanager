@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.0
+
+- **🎭 Sound board** (the 🎭 button at the top of the Chat page): grunts, strains, jumps, hurt and death cries, yells, battle cries, screams, roars, growls, laughs, evil laughs, chuckles, giggles, groans, moans, sighs, gasps, panting, coughs, sneezes, sniffs, hmm, hmph, shush, sobs and whimpers. Click a pad or press its key; every press is a new take.
+  - **Built-in synth voice**: instant, works offline, no voice needed. Man, Woman, Kid, Old, Brute, Creature and Tiny, or set pitch, body size, roughness and breathiness yourself.
+  - Or use your **🐦 Mynah voices** or **Windows voices** (they say the sound; with Chatterbox Turbo, laughs, sighs, gasps and coughs are real ones). Type anything for the voice to say, too.
+  - **Intensity**, **length** and **variation** sliders (variation makes each take a little different, the way games need).
+  - **Effects**: pitch, gravel, robot, warble, echo, reverb, tone, radio, backwards and volume, with presets (Orc, Goblin, Giant, Monster, Demon, Robot, Ghost, Alien, Radio, Cave, Chipmunk). Save your own effects.
+  - **Save** any take as a WAV file, or **📦 make a sound pack**: several takes of each sound you pick, named like `my_game_grunt_01.wav`, in Documents\Game Voice Sounds.
+- **Voice effects in chat**: give a character a voice effect (character editor → Voice effect, or Sound board → Use in chat), or put one on a voice for every chat. Replies are read aloud through it. (Saved audio files keep the plain voice.)
+- **Game sounds in replies** (⚙ Chat options → Game sounds): characters can [grunt], [yell], [scream], [growl], [roar], [moan], [pant], [sob], [whimper], [giggle], [evil laugh], [battle cry]… with any voice, made by the Sound board. Turbo's sounds now also play with voices that can't make them. Click any sound chip in a reply to hear it.
+- The app's window may start sounds by itself (no click needed first), so auto-read and sounds always play.
+
 ## 1.8.5
 
 - **More natural reading aloud**:

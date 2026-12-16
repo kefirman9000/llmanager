@@ -68,6 +68,8 @@ func (a *App) routes(ui fs.FS) http.Handler {
 	api("/api/chat/stream", a.handleChatStream)
 	api("/api/voice/speak", a.handleVoiceSpeak)
 	api("/api/voice/listen", a.handleVoiceListen)
+	api("/api/voice/win-wav", a.handleWinWAV)
+	api("/api/sfx/save", a.handleSfxSave)
 	api("/api/upload", a.handleUpload)
 	api("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {

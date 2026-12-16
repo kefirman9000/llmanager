@@ -1017,7 +1017,7 @@ async function renderChat(el) {
       <div class="chat-list"><div class="chat-list-head"><button class="btn primary" id="newChat" style="width:100%">＋ New chat</button>
         <input type="search" id="chatSearch" placeholder="🔍 Search chats" style="width:100%;margin-top:8px"></div><div class="chat-items" id="chatItems"></div></div>
       <div class="chat-main">
-        <div class="chat-top"><b id="chatTitle" title="Double-click to rename">New chat</b><button class="btn ghost sm" id="chatMenuBtn" title="Rename, export, characters, chat options">⋯</button><button class="btn ghost sm" id="chatOptsBtn" title="Chat options: reply length, actions, creativity, language, your own rules">⚙</button><div class="menu" id="chatMenu" hidden></div><span class="spacer"></span>
+        <div class="chat-top"><b id="chatTitle" title="Double-click to rename">New chat</b><button class="btn ghost sm" id="chatMenuBtn" title="Rename, export, characters, chat options">⋯</button><button class="btn ghost sm" id="chatOptsBtn" title="Chat options: reply length, actions, creativity, language, your own rules">⚙</button><button class="btn ghost sm" id="chatSfxBtn" title="Sound board: grunts, laughs, yells, moans… for your game, with effects">🎭</button><div class="menu" id="chatMenu" hidden></div><span class="spacer"></span>
           <select id="chatChar" title="Character: who answers, and the instructions it follows"></select>
           <button class="btn ghost sm" id="chatAddChar" title="Add another character to this chat (a group chat, each with their own voice)">👥＋</button><div class="menu" id="castMenu" hidden></div>
           <label class="row small muted" title="Think: let the model reason before answering, and show its thinking live. Works with models marked 🧠"><input type="checkbox" id="chatThink"> 🧠</label>
@@ -1040,6 +1040,7 @@ async function renderChat(el) {
       </div></div>`;
     $("#newChat").onclick = () => {
       if (chat.streaming) return;
+      SFX.toggle(false);
       stopReading(); localStorage.removeItem("chatOpen");
       const ch = charById(chat.char);
       chat.cur = ch && ch.greeting ? newChatObj() : null;
@@ -1051,6 +1052,7 @@ async function renderChat(el) {
     $("#chatChar").onchange = (e) => pickCharacter(e.target.value);
     $("#chatAddChar").onclick = (e) => castMenu(e.currentTarget);
     $("#chatOptsBtn").onclick = () => openChatOptions();
+    $("#chatSfxBtn").onclick = () => SFX.toggle();
     $("#memMeter").onclick = () => {
       const c = chat.cur; if (!c) return;
       const pct = Math.round((memUse() / ctxSize()) * 100);
@@ -1118,6 +1120,8 @@ async function renderChat(el) {
     $("#chatAutoRead").onchange = (e) => { voice.auto = e.target.checked; if (!voice.auto) stopReading(); saveVoice(); };
     $("#chatMsgs").addEventListener("click", (e) => {
       if (e.target.closest("[data-showsum]")) { showSummary(); return; }
+      const snd = e.target.closest(".snd");
+      if (snd) { playChip(snd); return; }
       const br = e.target.closest("[data-branch]");
       if (br) { branchChat(+br.dataset.branch); return; }
       const rg = e.target.closest("[data-regen]");
@@ -1173,6 +1177,7 @@ async function renderChat(el) {
 
 // Open a saved chat and jump to its newest message.
 async function openChat(id) {
+  SFX.toggle(false);
   const c = await act("chat-get", { id });
   if (!c) { localStorage.removeItem("chatOpen"); return; }
   chat.cur = c;
@@ -1317,7 +1322,7 @@ function warmVoice(sel) {
 // Plain words to say: no code, no markdown symbols.
 function speakable(mdText) {
   let t = mdText || "";
-  if (soundsLive()) t = actionsToTags(t);     // *laughs* -> [laugh], so Turbo really laughs
+  if (tagsActive()) t = actionsToTags(t);     // *laughs* -> [laugh], so Turbo (or the Sound board) really laughs
   if (muteActions()) t = stripActions(t);
   const fences = (t.match(/```/g) || []).length;
   if (fences % 2) t = t.slice(0, t.lastIndexOf("```"));         // a code block still streaming in
@@ -1460,6 +1465,44 @@ function domPieces(bubble) {
   return out;
 }
 
+// Which pieces need making ahead of time (anything not spoken by speechSynthesis).
+function needsFetch(it) {
+  if (it.sfx) return true;
+  if (!it.sel) return false;
+  return it.sel.startsWith("mynah:") || (it.sel.startsWith("win:") && !!it.fx && !voice.winWavBroken);
+}
+function fetchPiece(it) {
+  const toAudio = (blob) => { const url = URL.createObjectURL(blob), a = new Audio(); a.preload = "auto"; a.src = url; return { url, audio: a }; };
+  const fail = async (r, m) => { if (!r.ok) { try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); };
+  const hdr = { "X-AICM-Token": TOKEN, "Content-Type": "application/json" };
+  if (it.sfx) it.p = SFX.chatClip(it.sfx, it.sel, it.fx).then((data) => ({ data }));
+  else if (it.sel.startsWith("win:"))
+    it.p = fetch("/api/voice/win-wav", { method: "POST", headers: hdr, body: JSON.stringify({ text: stripSoundTags(it.text), voice: it.sel.slice(4), speed: voice.speed }) })
+      .then((r) => fail(r, "Windows couldn't speak.")).then(toAudio);
+  else
+    it.p = fetch("/api/voice/speak", { method: "POST", headers: hdr, body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
+      .then((r) => fail(r, "Mynah couldn't speak.")).then(toAudio);   // decoded ahead of time, so it starts the instant the last one ends
+  it.p.catch(() => {});
+}
+// Split a piece into spoken text and sounds the Sound board plays: game sounds like
+// [grunt], and every sound tag when the voice can't make it itself (not Turbo).
+function boardPieces(it) {
+  it.fx = it.sfx ? it.fx : SFX.fxForItem(it);
+  if (!SFX.gameSoundsOn() || !new RegExp(SOUND_RE.source, "i").test(it.text)) return [it];
+  const turbo = it.sel && it.sel.startsWith("mynah:") && soundsLive();
+  const out = [];
+  let text = "";
+  const flush = () => { if (/[\p{L}\p{N}]/u.test(text)) out.push({ ...it, text: text.trim() + (/\n$/.test(text) ? "\n" : "") }); text = ""; };
+  for (const part of it.text.split(/(\[[^\]\n]{1,30}\])/)) {
+    const tag = (part.match(/^\[([^\]]+)\]$/) || [])[1];
+    const t = tag && tag.toLowerCase();
+    if (t && SFX.TAGS[t] && !(turbo && SOUND_TAGS_TURBO.includes(t))) { flush(); out.push({ text: "", sel: it.sel, who: it.who, sfx: t, fx: it.fx }); }
+    else text += part;
+  }
+  flush();
+  return out.length ? out : [it];
+}
+
 class Reader {
   // sel: the voice to use for anything without its own. In scenes (group chats) each piece carries its own voice.
   constructor(sel, onEnd) {
@@ -1476,7 +1519,7 @@ class Reader {
       pieces = [];
       segs.forEach((g, i) => {
         const lastSeg = i === segs.length - 1;
-        for (const t of speechPieces(speakable(g.text), final || !lastSeg)) pieces.push({ text: t, sel: voiceForName(g.name) || this.sel, style: moodStyle(g.mood) });
+        for (const t of speechPieces(speakable(g.text), final || !lastSeg)) pieces.push({ text: t, sel: voiceForName(g.name) || this.sel, style: moodStyle(g.mood), who: g.name });
       });
     } else {
       this.text = speakable(mdText);
@@ -1484,13 +1527,13 @@ class Reader {
     }
     // While streaming, only hand over pieces that can't grow any more.
     const ready = final ? pieces : pieces.slice(0, -1);
-    for (let i = this.taken; i < ready.length; i++) this.items.push(ready[i]);
+    for (let i = this.taken; i < ready.length; i++) this.items.push(...boardPieces(ready[i]));
     this.taken = Math.max(this.taken, ready.length);
     this.final = final;
     this.pump();
   }
   // Read a ready-made list of pieces (strings, or {text, sel}).
-  feedPieces(list) { this.items.push(...list.map((x) => (typeof x === "string" ? { text: x, sel: this.sel } : x))); this.final = true; this.pump(); }
+  feedPieces(list) { this.items.push(...list.flatMap((x) => boardPieces(typeof x === "string" ? { text: x, sel: this.sel } : x))); this.final = true; this.pump(); }
   stop() {
     this.stopped = true; this.items = []; clearTimeout(this.gapT);
     if (this.audio) { this.audio.pause(); this.audio = null; }
@@ -1512,21 +1555,13 @@ class Reader {
     if (!this.playing) this.playNext();
   }
   prefetch() {
-    // Make the next two Mynah pieces while the current one plays.
+    // Make the next two pieces (Mynah lines, Sound board sounds…) while the current one plays.
     let ahead = 0;
     for (const it of this.items) {
       if (ahead >= 2) break;
-      if (!it.sel || !it.sel.startsWith("mynah:")) continue;
+      if (!needsFetch(it)) continue;
       ahead++;
-      if (it.p) continue;
-      it.p = fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" },
-        body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
-        .then(async (r) => { if (!r.ok) { let m = "Mynah couldn't speak."; try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); })
-        .then((blob) => {  // decode it ahead of time, so it starts the instant the last one ends
-          const url = URL.createObjectURL(blob), a = new Audio(); a.preload = "auto"; a.src = url;
-          return { url, audio: a };
-        });
-      it.p.catch(() => {});
+      if (!it.p) fetchPiece(it);
     }
   }
   async playNext() {
@@ -1539,8 +1574,26 @@ class Reader {
       const go = () => { this.playing = false; this.playNext(); };
       if (gap > 0.01 && !this.stopped) { clearTimeout(this.gapT); this.gapT = setTimeout(go, gap * 1000); } else go();
     };
-    if (!it.sel) return next();
-    if (it.sel.startsWith("win:")) {
+    if (!it.sel && !it.sfx) return next();
+    if (it.sfx) {
+      // A sound from the Sound board ([grunt], [yell]…).
+      if (!it.p) fetchPiece(it);
+      let d;
+      try { d = (await it.p).data; } catch (e) { console.error(e); return next(); }
+      if (this.stopped) return;
+      this.audio = SFX.playData(d, () => next(0.1));
+      return;
+    }
+    if (it.sel.startsWith("win:") && it.fx && !voice.winWavBroken) {
+      if (!it.p) fetchPiece(it);
+      try { await it.p; }
+      catch (e) {
+        // Windows couldn't make a file of the voice: read it plainly instead.
+        voice.winWavBroken = true; it.p = null;
+        toast("Voice effects with this Windows voice didn't work, so it reads without them. " + (e.message || ""), true);
+      }
+    }
+    if (it.sel.startsWith("win:") && !it.p) {
       if (!window.speechSynthesis) return next();
       const plain = stripSoundTags(it.text).trim();
       if (!plain) return next();
@@ -1566,6 +1619,8 @@ class Reader {
     const done = () => { if (fin) return; fin = true; URL.revokeObjectURL(url); next(pauseAfter(it, this.items[0])); };
     this.audio.onended = done; this.audio.onerror = done;
     this.prefetch();
+    if (it.fx) { try { await SFX.attachLive(this.audio, it.fx); } catch (e) { console.error(e); } }
+    if (this.stopped) { done(); return; }
     highlightPiece(this.key, it.text);
     this.audio.play().catch(done);
   }
@@ -1708,7 +1763,7 @@ function pieceVoice(el, fallback) {
 function mdPieces(m, sel) {
   if (m.scene) {
     const out = [];
-    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) out.push({ text: t, sel: voiceForName(g.name) || sel, style: moodStyle(g.mood) });
+    for (const g of parseScene(m.content)) for (const t of speechPieces(speakable(g.text), true)) out.push({ text: t, sel: voiceForName(g.name) || sel, style: moodStyle(g.mood), who: g.name });
     return out;
   }
   return speechPieces(speakable(m.content), true).map((t) => ({ text: t, sel }));
@@ -1723,7 +1778,7 @@ async function readMessage(key, text, startAt) {
   const sel = voiceForKey(key);
   if (!(await voiceReady(sel))) return;
   const b = bubbleFor(key);
-  let pieces = b ? domPieces(b).map((p) => { const line = p.el.closest && p.el.closest(".scene-line"); return { text: p.text, sel: pieceVoice(p.el, sel), style: line ? moodStyle(line.dataset.mood) : "" }; }) : speechPieces(speakable(text), true);
+  let pieces = b ? domPieces(b).map((p) => { const line = p.el.closest && p.el.closest(".scene-line"); return { text: p.text, sel: pieceVoice(p.el, sel), style: line ? moodStyle(line.dataset.mood) : "", who: line ? line.dataset.speaker : undefined }; }) : speechPieces(speakable(text), true);
   if (muteActions()) {
     // Read from the message itself (with the actions taken out), not from the screen.
     const m = chat.cur && chat.cur.messages[+String(key).split("-").pop()];
@@ -2125,6 +2180,7 @@ function openCharEditor(id) {
           <div class="row wrap" style="gap:10px;margin-top:10px">
             <label class="small muted">Model<br><select id="cModel">${models}</select></label>
             <label class="small muted">Voice<br><select id="cVoice">${voiceOptions(cur.voice || "", "Chat's own voice")}</select></label>
+            <label class="small muted" title="Make the voice sound like an orc, a robot, a ghost… Make your own on the 🎭 Sound board.">Voice effect<br><span class="row" style="gap:4px"><select id="cFx">${SFX.fxOptions(cur.fx)}</select><button class="btn ghost sm" id="cFxTry" title="Hear the effect (a laugh from the built-in synth)">▶</button></span></label>
           </div>
           <label class="row small" style="margin-top:10px;gap:8px"><input type="checkbox" id="cStay" ${cur.stayInRole ? "checked" : ""}> Stay in character no matter what (say "out of character" to talk to it normally)</label>
         </div>
@@ -2137,7 +2193,9 @@ function openCharEditor(id) {
       </div>`, (close) => {
       $("#modalBox").classList.add("wide");
       $("#cVoice").value = cur.voice || "";
-      const read = () => ({ ...cur, emoji: $("#cEmoji").value.trim() || "🎭", name: $("#cName").value, instructions: $("#cInstr").value, examples: $("#cEx").value, reminder: $("#cRem").value.trim(), greeting: $("#cGreet").value, model: $("#cModel").value, voice: $("#cVoice").value, stayInRole: $("#cStay").checked });
+      SFX.fxSelectValue($("#cFx"), cur.fx);
+      $("#cFxTry").onclick = () => SFX.preview($("#cFx").value, $("#cVoice").value).catch((e) => toast(e.message, true));
+      const read = () => ({ ...cur, fx: $("#cFx").value, emoji: $("#cEmoji").value.trim() || "🎭", name: $("#cName").value, instructions: $("#cInstr").value, examples: $("#cEx").value, reminder: $("#cRem").value.trim(), greeting: $("#cGreet").value, model: $("#cModel").value, voice: $("#cVoice").value, stayInRole: $("#cStay").checked });
       const save = async () => {
         const saved = await act("char-save", { character: read() });
         if (!saved) return null;
@@ -2253,7 +2311,7 @@ function drawCast() {
   drawVoicePicker();
   const cast = castOf();
   if (cast.length < 2) { bar.hidden = true; bar.innerHTML = ""; return; }
-  bar.hidden = false;
+  bar.hidden = SFX.isOpen();
   bar.innerHTML = `<span class="small muted">In this chat:</span>` + cast.map((id, i) => `<span class="cast-chip">${esc(emojiOf(id))} ${esc(nameOf(id))}
       <select data-castvoice="${esc(id)}" title="${esc(nameOf(id))}'s voice">${voiceOptions(voiceForChar(id), "🔇 No voice")}</select>
       ${i > 0 ? `<button data-uncast="${esc(id)}" title="Remove from this chat">✕</button>` : ""}</span>`).join("") +
@@ -2478,9 +2536,12 @@ function watchChatScroll() {
 }
 
 // ----- sounds: [laugh] [sigh] … become real sounds with Mynah's Chatterbox Turbo -----
-const SOUND_TAGS = ["laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"];
-const SOUND_RE = /\[(laugh|chuckle|sigh|gasp|cough|groan|sniff|shush|clear throat)\]/gi;
-const SOUND_ICON = { laugh: "😄", chuckle: "🙂", sigh: "😮‍💨", gasp: "😮", cough: "😷", groan: "😩", sniff: "🤧", shush: "🤫", "clear throat": "🗣" };
+// Turbo makes the first ones itself; the rest ("game sounds") are made by the Sound board.
+const SOUND_TAGS_TURBO = ["laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"];
+const SOUND_TAGS = SOUND_TAGS_TURBO.concat(["grunt", "effort", "hurt", "yell", "battle cry", "scream", "growl", "roar", "moan", "pant", "sob", "whimper", "giggle", "evil laugh", "hmph", "sneeze"]);
+const SOUND_RE = new RegExp("\\[(" + SOUND_TAGS.join("|") + ")\\]", "gi");
+const SOUND_ICON = { laugh: "😄", chuckle: "🙂", sigh: "😮‍💨", gasp: "😮", cough: "😷", groan: "😩", sniff: "🤧", shush: "🤫", "clear throat": "🗣",
+  grunt: "😤", effort: "🏋️", hurt: "🤕", yell: "📢", "battle cry": "⚔️", scream: "😱", growl: "🐺", roar: "🦁", moan: "😫", pant: "🥵", sob: "😭", whimper: "🥺", giggle: "🤭", "evil laugh": "😈", hmph: "😒", sneeze: "🤧" };
 // Written actions Turbo can perform: *laughs*, (sighs), *clears throat* …
 const ACTION_SOUNDS = [
   ["laugh(?:s|ing|ed)?(?: softly| quietly| loudly| nervously)?", "laugh"], ["chuckl(?:e|es|ing|ed)|giggl(?:e|es|ing|ed)", "chuckle"],
@@ -2488,23 +2549,45 @@ const ACTION_SOUNDS = [
   ["sniff(?:s|les|ling|ed)?", "sniff"], ["shush(?:es|ing|ed)?|shh+", "shush"],
   ["clears? (?:his |her |their |my )?throat|clearing (?:his |her |their |my )?throat", "clear throat"],
 ].map(([p, t]) => [new RegExp("[*(]\\s*(?:" + p + ")\\s*[.!]?\\s*[*)]", "gi"), t]);
+// … and ones only the Sound board makes (with Game sounds on).
+const ACTION_GAME_SOUNDS = [
+  ["laughs? (?:evilly|maniacally|wickedly)|cackl(?:e|es|ing|ed)", "evil laugh"], ["grunt(?:s|ing|ed)?", "grunt"], ["strain(?:s|ing|ed)?", "effort"],
+  ["yell(?:s|ing|ed)?|shout(?:s|ing|ed)?", "yell"], ["scream(?:s|ing|ed)?|shriek(?:s|ing|ed)?", "scream"], ["growl(?:s|ing|ed)?|snarl(?:s|ing|ed)?", "growl"],
+  ["roar(?:s|ing|ed)?", "roar"], ["moan(?:s|ing|ed)?", "moan"], ["pant(?:s|ing|ed)?", "pant"], ["sob(?:s|bing|bed)?|cr(?:y|ies|ying)", "sob"],
+  ["whimper(?:s|ing|ed)?", "whimper"], ["giggl(?:e|es|ing|ed)", "giggle"], ["hmph", "hmph"], ["sneez(?:e|es|ing|ed)", "sneeze"],
+].map(([p, t]) => [new RegExp("[*(]\\s*(?:" + p + ")\\s*[.!]?\\s*[*)]", "gi"), t]);
 // Is Mynah on an engine that makes real sounds, and are sounds wanted?
 function soundsLive() {
   const i = voice.info;
   if (!i || chatOpts().noSounds) return false;
   return i.running && i.mynah ? !!i.mynah.tagsWork : !!(i.hasEngines && i.engine === "Chatterbox Turbo");
 }
-function actionsToTags(t) { for (const [re, tag] of ACTION_SOUNDS) t = t.replace(re, "[" + tag + "]"); return t; }
+function actionsToTags(t) {
+  if (SFX.gameSoundsOn()) for (const [re, tag] of ACTION_GAME_SOUNDS) t = t.replace(re, "[" + tag + "]");   // before *laughs*, so *laughs evilly* stays evil
+  for (const [re, tag] of ACTION_SOUNDS) t = t.replace(re, "[" + tag + "]");
+  return t;
+}
+// Are sound tags turned into sounds at all (Turbo, or the Sound board)?
+const tagsActive = () => soundsLive() || SFX.gameSoundsOn();
 function stripSoundTags(t) { return String(t || "").replace(SOUND_RE, " ").replace(/[ \t]{2,}/g, " ").replace(/\s+([.,!?;:])/g, "$1"); }
 // Show tags as little chips (outside code blocks).
 function soundChips(html) {
   return html.split(/(<pre[\s\S]*?<\/pre>)/).map((part, i) => i % 2 ? part :
-    part.replace(SOUND_RE, (m, t) => `<span class="snd" data-snd="${t.toLowerCase()}" title="A sound (made by Mynah's Chatterbox Turbo voices)">${SOUND_ICON[t.toLowerCase()] || "🔈"} ${t.toLowerCase()}</span>`)).join("");
+    part.replace(SOUND_RE, (m, t) => `<span class="snd" data-snd="${t.toLowerCase()}" title="A sound (click to hear it). Made by Mynah's Chatterbox Turbo, or the 🎭 Sound board with Game sounds on">${SOUND_ICON[t.toLowerCase()] || "🔈"} ${t.toLowerCase()}</span>`)).join("");
+}
+// Click a sound chip to hear it, in that speaker's voice (or the synth).
+async function playChip(chip) {
+  const line = chip.closest(".scene-line");
+  const it = { text: "", sel: (line && voiceForName(line.dataset.speaker)) || currentVoice(), who: line ? line.dataset.speaker : undefined };
+  chip.classList.add("busy");
+  try { SFX.playData(await SFX.chatClip(chip.dataset.snd, it.sel, SFX.fxForItem(it))); }
+  catch (e) { toast(e.message || String(e), true); }
+  finally { chip.classList.remove("busy"); }
 }
 // What a reply looks like on screen, given the options (actions hidden, sounds as chips).
 function shownText(t) {
   t = String(t || "");
-  if (soundsLive()) t = actionsToTags(t);
+  if (tagsActive()) t = actionsToTags(t);
   return hideActions() ? stripActions(t) : t;
 }
 // Text of an element with sound chips turned back into [tags] (for reading aloud).
@@ -2541,6 +2624,8 @@ function openChatOptions() {
       <input type="checkbox" class="switch" id="oPlain" ${o.plain ? "checked" : ""}>
       <div><b>Sounds</b><div class="small muted">Let replies laugh, sigh, gasp… out loud. Needs Mynah's <b>Chatterbox Turbo</b> engine (Settings → Voice)${soundsLive() || chatOpts().noSounds ? "" : ": not on right now"}.</div></div>
       <input type="checkbox" class="switch" id="oSounds" ${o.noSounds ? "" : "checked"}>
+      <div><b>Game sounds</b><div class="small muted">Grunts, yells, screams, growls, moans, sobs… in replies, made by the 🎭 Sound board. Works with any voice (and plays Turbo's sounds for voices that can't).</div></div>
+      <input type="checkbox" class="switch" id="oGame" ${o.gameSounds ? "checked" : ""}>
       <div><b>No emoji</b></div>
       <input type="checkbox" class="switch" id="oEmoji" ${o.noEmoji ? "checked" : ""}>
       <div><b>Always reply in</b><div class="small muted">Leave empty to match your language.</div></div>
@@ -2555,13 +2640,13 @@ function openChatOptions() {
       o[b.dataset.o] = b.dataset.v;
       b.parentElement.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
     }));
-    $("#oReset").onclick = () => { Object.assign(o, { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "", noSounds: false }); close(); saveOpts(o); };
+    $("#oReset").onclick = () => { Object.assign(o, { length: "", actions: "", plain: false, noEmoji: false, creativity: "", language: "", custom: "", noSounds: false, gameSounds: false }); close(); saveOpts(o); };
     const saveOpts = async (v) => {
       const r = await act("chat-options", { options: v });
       if (r) { S.config.chatOptions = r; toast("Chat options saved"); drawChat(); }
     };
     $("#oSave").onclick = async () => {
-      Object.assign(o, { noSounds: !$("#oSounds").checked, plain: $("#oPlain").checked, noEmoji: $("#oEmoji").checked, language: $("#oLang").value.trim(), custom: $("#oCustom").value });
+      Object.assign(o, { noSounds: !$("#oSounds").checked, gameSounds: $("#oGame").checked, plain: $("#oPlain").checked, noEmoji: $("#oEmoji").checked, language: $("#oLang").value.trim(), custom: $("#oCustom").value });
       close(); saveOpts(o);
     };
   });

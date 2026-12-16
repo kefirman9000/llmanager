@@ -753,6 +753,8 @@ func (a *App) action(req map[string]any) (any, error) {
 
 	case "voice-info":
 		return a.voiceInfo(), nil
+	case "sfx-open":
+		return map[string]string{"dir": sfxDir()}, openSfxDir(str(req, "pack"))
 
 	case "mynah-start":
 		return nil, a.startMynah()

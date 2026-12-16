@@ -131,7 +131,14 @@ type ChatOptions struct {
 	Language   string `json:"language"`   // always reply in this language ("" = whatever the user writes in)
 	Custom     string `json:"custom"`     // the user's own rules for every chat
 	NoSounds   bool   `json:"noSounds"`   // don't let characters laugh, sigh… (only works with Mynah's Chatterbox Turbo)
+	GameSounds bool   `json:"gameSounds"` // grunts, yells, screams… made by the Sound board (any voice)
 }
+
+// Sounds the Sound board can make in a reply, with any voice. The first ones are
+// also real sounds with Mynah's Chatterbox Turbo; the rest are always made by the board.
+var gameSoundTags = []string{"laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat",
+	"grunt", "effort", "hurt", "yell", "battle cry", "scream", "growl", "roar", "moan", "pant", "sob", "whimper",
+	"giggle", "evil laugh", "hmph", "sneeze"}
 
 // rules turns the options into instructions for the model.
 func (o ChatOptions) rules(scene bool, sounds []string) string {
@@ -143,6 +150,9 @@ func (o ChatOptions) rules(scene bool, sounds []string) string {
 		}
 		r = append(r, "Your replies are read aloud by a voice that can make real sounds. Where it fits naturally, put a sound tag in the text: "+
 			strings.Join(tags, " ")+". For example: \"That's hilarious [laugh] okay, okay.\" Use them sparingly, and only these exact tags.")
+		if o.GameSounds {
+			r = append(r, "The sounds fit action and drama: a [grunt] or [effort] when straining, [hurt] when hit, a [yell] or [battle cry] when charging in, a [scream] when terrified. Put each tag right where the sound happens.")
+		}
 	}
 	switch o.Length {
 	case "short":

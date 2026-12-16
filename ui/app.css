@@ -579,3 +579,40 @@ main.chatmode { padding: 0; overflow: hidden; }
 .seg button:disabled { opacity: .45; cursor: not-allowed; }
 
 .restart-veil { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); color: #fff; font-size: 18px; font-weight: 600; }
+
+/* ----- Sound board (Chat page) ----- */
+.sfx { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+.sfx-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.sfx-head select { max-width: 280px; }
+.sfx-body { flex: 1; display: flex; gap: 16px; min-height: 0; overflow: hidden; padding: 14px 18px; }
+.sfx-left { flex: 1; min-width: 0; overflow-y: auto; padding-right: 4px; }
+.sfx-right { width: 330px; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.sfx-group + .sfx-group { margin-top: 12px; }
+.sfx-gt { font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin: 0 0 6px; }
+.sfx-pads { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.sfx-pad { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 12px 6px 9px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); cursor: pointer; box-shadow: var(--shadow); transition: transform .06s, border-color .12s, background .12s; user-select: none; }
+.sfx-pad:hover { border-color: var(--accent); }
+.sfx-pad:active, .sfx-pad.hit { transform: scale(.95); background: var(--accent-soft); border-color: var(--accent); }
+.sfx-pad.busy { opacity: .6; cursor: progress; }
+.sfx-pad.busy::after { content: ""; position: absolute; top: 6px; left: 6px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: sp .8s linear infinite; }
+.sfx-pad .e { font-size: 24px; line-height: 1.1; }
+.sfx-pad .l { font-size: 12.5px; font-weight: 600; }
+.sfx-pad kbd { position: absolute; top: 5px; right: 7px; font: 600 10px ui-monospace, Consolas, monospace; color: var(--faint); }
+.sfx-say { display: flex; gap: 8px; margin-top: 14px; }
+.sfx-say input { flex: 1; }
+#sfxWave { width: 100%; height: 70px; margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: block; }
+.sfx-takes { margin-top: 12px; }
+.sfx-take { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 8px; font-size: 13px; }
+.sfx-take:nth-child(even) { background: var(--panel); }
+.sfx-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.sfx-box input:not([type]) { width: 100%; margin-top: 4px; }
+.sfx-bt { display: flex; align-items: center; font-weight: 650; margin-bottom: 8px; }
+.sfx-sl { display: grid; grid-template-columns: 64px 1fr 76px; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); margin: 3px 0; }
+.sfx-sl input { width: 100%; accent-color: var(--accent); }
+.sfx-sl b { font-weight: 550; text-align: right; color: var(--text); font-size: 12px; }
+.sfx-packlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 10px 0; max-height: 46vh; overflow-y: auto; }
+#chatSfxBtn.on { background: var(--accent-soft); color: var(--accent); }
+.snd { cursor: pointer; }
+.snd:hover { color: var(--accent); }
+.snd.busy { opacity: .5; }
+@media (max-width: 900px) { .sfx-body { flex-direction: column; overflow-y: auto; } .sfx-right { width: auto; overflow: visible; } .sfx-left { overflow: visible; } }

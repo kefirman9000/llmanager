@@ -1,0 +1,132 @@
+package main
+
+// The Sound board on the Chat page: grunts, laughs, yells… for games and videos.
+// The sounds themselves are made in the page (a built-in voice synthesizer, or
+// a Mynah / Windows voice, then effects). Here: Windows voices as WAV (the page
+// can't record speechSynthesis), and saving finished sounds to a folder.
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// sfxDir is where Sound board sounds go: Documents\Game Voice Sounds.
+func sfxDir() string {
+	home, _ := os.UserHomeDir()
+	docs := filepath.Join(home, "Documents")
+	if _, err := os.Stat(docs); err != nil {
+		docs = home
+	}
+	return filepath.Join(docs, "Game Voice Sounds")
+}
+
+func jsonError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// handleWinWAV speaks a short text with a Windows voice and returns the WAV.
+func (a *App) handleWinWAV(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Text  string  `json:"text"`
+		Voice string  `json:"voice"`
+		Speed float64 `json:"speed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+		jsonError(w, 400, "nothing to say")
+		return
+	}
+	if req.Speed <= 0 {
+		req.Speed = 1
+	}
+	tmp, err := os.CreateTemp("", "aicm-sfx-*.wav")
+	if err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	path := tmp.Name()
+	tmp.Close()
+	defer os.Remove(path)
+	if err := windowsSpeechToFile(req.Text, req.Voice, req.Speed, path); err != nil {
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+// sfxName makes a file or folder name safe ("Orc grunt 03"), without the
+// ".wav" (added here) and without any folder parts.
+func sfxName(s, def string) string {
+	s = strings.TrimSuffix(strings.TrimSpace(s), ".wav")
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "/", " "), "\\", " ")
+	s = strings.TrimLeft(safeFileName(s), ". ")
+	if s == "" || s == "Chat reply" {
+		return def
+	}
+	return s
+}
+
+// handleSfxSave saves one WAV the page made: POST body = the WAV,
+// ?name=orc grunt 01&pack=Orc (pack = a subfolder, optional).
+func (a *App) handleSfxSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+	if err != nil {
+		jsonError(w, 400, "the sound is too big")
+		return
+	}
+	if _, _, _, _, err := pcmFromWAV(b); err != nil {
+		jsonError(w, 400, err.Error())
+		return
+	}
+	dir := sfxDir()
+	if p := strings.TrimSpace(r.URL.Query().Get("pack")); p != "" {
+		dir = filepath.Join(dir, sfxName(p, "Sound pack"))
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	name := sfxName(r.URL.Query().Get("name"), "sound")
+	path := filepath.Join(dir, name+".wav")
+	if r.URL.Query().Get("replace") != "1" {
+		path = uniquePath(dir, name, ".wav")
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]string{"path": path, "name": filepath.Base(path), "dir": dir})
+}
+
+// openSfxDir opens the sounds folder (or a pack inside it).
+func openSfxDir(pack string) error {
+	dir := sfxDir()
+	if pack = strings.TrimSpace(pack); pack != "" {
+		dir = filepath.Join(dir, sfxName(pack, "Sound pack"))
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return errors.New("couldn't make the folder " + dir)
+	}
+	return openPath(dir)
+}

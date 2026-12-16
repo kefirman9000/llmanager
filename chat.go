@@ -152,7 +152,9 @@ func (a *App) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	opts := a.cfg.get().ChatOpts
 	var sounds []string
 	if !opts.NoSounds {
-		if ok, tags := a.soundTagsLive(); ok {
+		if opts.GameSounds {
+			sounds = gameSoundTags // the Sound board plays them with any voice
+		} else if ok, tags := a.soundTagsLive(); ok {
 			sounds = tags
 		}
 	}
