@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.12.1
+
+- The Sound board is shared with Mynah 1.10.0, which now has it too (🎛 Sound board and 🎙 Live mic in its new top bar). `ui/sfx.js` and `ui/sfx-live.js` are copied into Mynah's `board/` folder.
+
 ## 1.12.0
 
 - **🎙 Live mic** on the Sound board: talk and hear yourself through a deck's effect in real time (pitch, shake, rasp, gate, enhance, gravel, robot, speakers, rooms, echo…). Pick the mic and where the sound goes. **● Record** keeps the clean mic sound in Your recordings, to play through any effect later.

@@ -6,7 +6,10 @@
 // The same effects can be put on a character's voice in chat, and replies can use
 // [grunt] [yell] [scream]… tags that the board plays (Chat options → Game sounds).
 
+// The same file runs in Mynah's Sound board window (board-host.js sets SFX_HOST = "mynah").
 const SFX = (() => {
+  const HOST = (typeof window !== "undefined" && window.SFX_HOST) || "aicm";
+  const SAVE_WHERE = HOST === "mynah" ? "Mynah's outputs\\Sound board" : "Documents\\Game Voice Sounds";
   const SR = 44100;
   let actx = null;
   function audioCtx() {
@@ -1115,7 +1118,7 @@ const SFX = (() => {
     el.innerHTML = `
       <div class="sfx-head"><b>🎭 Sound board</b>
         <div class="seg sfx-tabs">${[0, 1].map((i) => `<button data-tab="${i}" data-jamtab="${i}" class="${i === k ? "on" : ""} ${jams[i].on ? "live" : ""}">Voice ${"AB"[i]} <span class="small">· ${esc(srcName(st.decks[i]))}${fxLabel(st.decks[i]) ? " · " + esc(fxLabel(st.decks[i])) : ""}</span></button>`).join("")}</div>
-        <span class="spacer"></span><button class="btn sm" id="sfxStopAll" title="Stop both decks (Esc)">■ Stop all</button><button class="btn sm" id="sfxBack">✕ Back to chat</button></div>
+        <span class="spacer"></span><button class="btn sm" id="sfxStopAll" title="Stop both decks (Esc)">■ Stop all</button>${HOST === "aicm" ? `<button class="btn sm" id="sfxBack">✕ Back to chat</button>` : ""}</div>
       <div class="sfx-body">
         <div class="sfx-left">
           <div class="sfx-jam" id="sfxJam${k}">
@@ -1176,15 +1179,15 @@ const SFX = (() => {
           <div class="sfx-box"><div class="sfx-bt">Save</div>
             <label class="small muted">Pack name (folder and file names)<input id="sfxPack" value="${esc(st.pack)}"></label>
             <div class="row wrap" style="gap:6px;margin-top:8px"><button class="btn sm primary" id="sfxMakePack">📦 Make a sound pack…</button><button class="btn sm" id="sfxOpen">📂 Open folder</button></div>
-            <div class="small faint" style="margin-top:6px">WAV files go to Documents\\Game Voice Sounds.</div>
+            <div class="small faint" style="margin-top:6px">WAV files go to ${SAVE_WHERE}.</div>
           </div>
-          <div class="sfx-box"><div class="sfx-bt">Use in chat</div>
+          ${HOST !== "aicm" ? "" : `<div class="sfx-box"><div class="sfx-bt">Use in chat</div>
             <div class="small muted">Put Voice ${"AB"[k]}'s effect on a character's voice (or a voice in every chat) when replies are read aloud.</div>
             <div class="row" style="gap:6px;margin-top:6px"><select id="sfxUseOn" style="flex:1"><option value="">Pick a character or voice…</option>${chatChars}${vlist}</select><button class="btn sm" id="sfxUse">Use</button></div>
             <label class="row small" style="gap:8px;margin-top:8px"><input type="checkbox" id="sfxGame" ${gameSoundsOn() ? "checked" : ""}> Game sounds in replies: [grunt] [yell] [scream]…</label>
             <label class="small muted" style="display:block;margin-top:6px">Chat sounds are made with
               <select id="sfxChatSrc"><option value="voice">the character's own 🐦 voice, when it has one</option><option value="synth">the built-in synth</option></select></label>
-          </div>
+          </div>`}
         </div>
       </div>`;
     const ss = $("#sfxSrc", el); ss.value = d.src; if (ss.value !== d.src) { d.src = "synth"; ss.value = "synth"; }
@@ -1194,7 +1197,7 @@ const SFX = (() => {
     $("#sfxEmo", el).value = d.emotion; $("#sfxShape", el).value = f.shape;
     if (d.charName && chars[d.charName]) $("#sfxChar", el).value = "";
     wireLive();
-    $("#sfxChatSrc", el).value = st.chatSrc;
+    if (HOST === "aicm") $("#sfxChatSrc", el).value = st.chatSrc;
     wire();
     drawJam(0); drawJam(1);
     drawTakes(); drawWave(takes[0] && takes[0].data);
@@ -1210,7 +1213,7 @@ const SFX = (() => {
   function fxChanged() { liveRefresh(); const d = D(); d.preset = "custom"; el.querySelectorAll("[data-preset]").forEach((c) => c.classList.remove("on")); save(); }
   function wire() {
     const d = D();
-    $("#sfxBack", el).onclick = () => toggle(false);
+    const bk = $("#sfxBack", el); if (bk) bk.onclick = () => toggle(false);
     $("#sfxStopAll", el).onclick = () => { jamStop(0); jamStop(1); if (lastPlay) lastPlay.pause(); };
     el.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { st.cur = +b.dataset.tab; save(); draw(); }));
     $(".sfx-jambtn", el).onclick = () => (jams[st.cur].on ? jamStop(st.cur) : jamStart(st.cur));
@@ -1302,9 +1305,11 @@ const SFX = (() => {
     $("#sfxMakePack", el).onclick = packDialog;
     const say = () => { const t = $("#sfxText", el).value.trim(); if (t) fire("custom", true, t); };
     $("#sfxSay", el).onclick = say; $("#sfxText", el).onkeydown = (e) => { if (e.key === "Enter") say(); };
+    if (HOST === "aicm") {
     $("#sfxUse", el).onclick = useInChat;
     $("#sfxGame", el).onchange = async (e) => { const o = { ...chatOpts(), gameSounds: e.target.checked }; if (e.target.checked) o.noSounds = false; const r = await act("chat-options", { options: o }); if (r && S && S.config) S.config.chatOptions = r; };
     $("#sfxChatSrc", el).onchange = (e) => { st.chatSrc = e.target.value; save(); };
+    }
     // recordings
     const rb = $("#sfxRec", el);
     if (rb) rb.onclick = () => recordDialog();
@@ -1449,7 +1454,7 @@ const SFX = (() => {
     const items = d.src === "rec" ? clips.map((c) => ({ id: c.id, label: c.name, emoji: "🎙", group: "Your recordings", on: true })) : SOUNDS.map((s) => ({ ...s, on: s.group === "Action" || s.group === "Yells" }));
     const gs = d.src === "rec" ? ["Your recordings"] : groups;
     modal(`<h2>📦 Make a sound pack with Voice ${"AB"[st.cur]}</h2>
-      <p>Several takes of each sound you pick, with this deck's voice and effect, saved as WAV files in <b>Documents\\Game Voice Sounds\\${esc(st.pack || "My game")}</b>.</p>
+      <p>Several takes of each sound you pick, with this deck's voice and effect, saved as WAV files in <b>${SAVE_WHERE}\\${esc(st.pack || "My game")}</b>.</p>
       <div class="row" style="gap:10px"><label class="small muted">Takes of each sound <input type="number" id="mPackN" min="1" max="12" value="4" style="width:70px"></label>
         <label class="row small" style="gap:6px"><input type="checkbox" id="mPackRand"> A different random effect for each take</label>
         <span class="spacer"></span><button class="link small" id="mPackAll">All</button><button class="link small" id="mPackNone">None</button></div>
@@ -1937,6 +1942,7 @@ const SFX = (() => {
     playData(d);
   }
 
-  return { denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+  async function openLive() { live.open = true; if (!live.devices.ins.length) await listDevices(true); draw(); }
+  return { openLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
     synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();
