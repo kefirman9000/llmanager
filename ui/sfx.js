@@ -868,9 +868,9 @@ const SFX = (() => {
     const vlist = mynahVoices().map((n) => `<option value="voice:mynah:${esc(n)}">🐦 ${esc(n)} (any chat)</option>`).join("") +
       voice.winVoices.map((v) => `<option value="voice:win:${esc(v.name)}">${esc(v.name.replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, ""))} (any chat)</option>`).join("");
     const my = mynahVoices();
-    const revoiceBox = my.length ? `<label class="sfx-sl" style="grid-template-columns:64px 1fr" title="Mynah's voice changer turns the sound into one of your cloned voices: the most realistic option. ${canRevoice() ? "" : "Needs Mynah 1.7.1 (Settings → Voice → Update Mynah)."}"><span>Re-voice</span>
+    const revoiceBox = my.length ? `<label class="sfx-sl" style="grid-template-columns:64px 1fr" title="Mynah's voice changer turns the sound into one of your cloned voices: the most realistic option. ${canRevoice() ? "" : "Needs Mynah 1.9.1 (Settings → Voice → Update Mynah)."}"><span>Re-voice</span>
         <select id="sfxRevoice" ${canRevoice() ? "" : "disabled"}><option value="">Off</option>${my.map((n) => `<option value="${esc(n)}">🐦 as ${esc(n)}</option>`).join("")}</select></label>
-        ${canRevoice() ? `<div class="small faint">Real human sound: Mynah turns each take into your voice. Slower (a second or two a take).</div>` : `<div class="small faint">Update Mynah to 1.7.1 to turn takes into your cloned voices.</div>`}` : "";
+        ${canRevoice() ? `<div class="small faint">Real human sound: Mynah turns each take into your voice. Slower (a second or two a take).</div>` : `<div class="small faint">Update Mynah to 1.9.1 to turn takes into your cloned voices.</div>`}` : "";
     const groups = [...new Set(SOUNDS.map((s) => s.group))];
     el.innerHTML = `
       <div class="sfx-head"><b>🎭 Sound board</b>

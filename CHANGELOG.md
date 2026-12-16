@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.1
+
+- Re-voicing on the Sound board needs Mynah 1.9.1 (Settings → Voice → Update Mynah).
+
 ## 1.10.0
 
 - **Sound board: two voices, auto-play and a real voice changer**
@@ -10,7 +14,7 @@
   - New effects: **Whisper**, **Growl** (an octave below, underneath), **Rasp**, **8-bit**, **Crowd** (up to 6 voices), **Distance**, **Breath in before**, places (**small room, bathroom, big hall, cave, cathedral, forest, metal tunnel**) and speakers (**phone call, radio, walkie-talkie, megaphone, helmet / mask, underwater, old record**).
   - **35 presets** in groups: Fantasy (orc, goblin, troll, dwarf, elf, giant, dragon, witch, wizard, fairy), Horror (zombie, ghost, demon, vampire, possessed, whispering spirit, monster), Sci-fi (robot, cyborg, alien, computer AI, space marine), Real world (walkie-talkie, phone call, radio, megaphone, far away, underwater, cave, big hall, bathroom, army) and Fun (chipmunk, retro 8-bit, slow motion, tiny), plus **🎲 Random**.
   - **🎙 Your recordings and files**: record yourself doing the grunt, laugh or yell, or drop in sound files, then play them through any effect. They're kept between sessions.
-  - **Re-voice with Mynah** (needs Mynah 1.7.1): Mynah's voice changer turns any take, whether synth, recording or file, into one of your cloned voices. This is the most realistic option.
+  - **Re-voice with Mynah** (needs Mynah 1.9.1): Mynah's voice changer turns any take, whether synth, recording or file, into one of your cloned voices. This is the most realistic option.
   - The built-in synth sounds more human: harder, brighter voices when it's intense, a natural pitch wander, and breath at the start and end of sounds.
   - Sound packs can use a different random effect for each take.
 - Character voice effects in chat use the new voice changer too.

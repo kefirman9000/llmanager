@@ -91,7 +91,7 @@ func (a *App) handleVoiceConvert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !st.can("convert") {
-		jsonError(w, http.StatusServiceUnavailable, "Re-voicing needs Mynah 1.7.1 or newer: Settings → Voice → Update Mynah.")
+		jsonError(w, http.StatusServiceUnavailable, "Re-voicing needs Mynah 1.9.1 or newer: Settings → Voice → Update Mynah.")
 		return
 	}
 	// The first time, Mynah downloads its voice changer (about 1 GB).
