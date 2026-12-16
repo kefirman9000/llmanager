@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -40,9 +41,10 @@ func (a *App) handleWinWAV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Text  string  `json:"text"`
-		Voice string  `json:"voice"`
-		Speed float64 `json:"speed"`
+		Text   string  `json:"text"`
+		Voice  string  `json:"voice"`
+		Speed  float64 `json:"speed"`
+		Strict bool    `json:"strict"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
 		jsonError(w, 400, "nothing to say")
@@ -59,7 +61,7 @@ func (a *App) handleWinWAV(w http.ResponseWriter, r *http.Request) {
 	path := tmp.Name()
 	tmp.Close()
 	defer os.Remove(path)
-	if err := windowsSpeechToFile(req.Text, req.Voice, req.Speed, path); err != nil {
+	if err := windowsSpeech(req.Text, req.Voice, req.Speed, path, req.Strict); err != nil {
 		jsonError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -139,6 +141,9 @@ func (a *App) handleSfxSave(w http.ResponseWriter, r *http.Request) {
 	if p := strings.TrimSpace(r.URL.Query().Get("pack")); p != "" {
 		dir = filepath.Join(dir, sfxName(p, "Sound pack"))
 	}
+	if sub := strings.TrimSpace(r.URL.Query().Get("sub")); sub != "" { // a character's folder inside the pack
+		dir = filepath.Join(dir, sfxName(sub, "Character"))
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		jsonError(w, 500, err.Error())
 		return
@@ -165,4 +170,34 @@ func openSfxDir(pack string) error {
 		return errors.New("couldn't make the folder " + dir)
 	}
 	return openPath(dir)
+}
+
+// WinVoice is a voice Windows can save to a file (System.Speech), with its language,
+// e.g. en-IN for English with an Indian accent.
+type WinVoice struct {
+	Name    string `json:"name"`
+	Culture string `json:"culture"`
+	Gender  string `json:"gender"`
+}
+
+// windowsVoiceList lists the installed System.Speech voices (Windows only).
+func windowsVoiceList() ([]WinVoice, error) {
+	out := []WinVoice{}
+	if runtime.GOOS != "windows" {
+		return out, nil
+	}
+	script := `Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name + "|" + $_.VoiceInfo.Culture.Name + "|" + $_.VoiceInfo.Gender }`
+	b, err := hiddenCmd("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script).Output()
+	if err != nil {
+		return out, errors.New("couldn't list the Windows voices")
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		p := strings.Split(strings.TrimSpace(line), "|")
+		if len(p) == 3 && p[0] != "" {
+			out = append(out, WinVoice{Name: p[0], Culture: p[1], Gender: p[2]})
+		}
+	}
+	return out, nil
 }

@@ -606,6 +606,12 @@ func (a *App) saveSpeech(h *jobHandle, pieces, voices, styles []string, voiceSel
 // The text and voice name go through a file and environment variables, never
 // into the script itself.
 func windowsSpeechToFile(text, voiceName string, speed float64, out string) error {
+	return windowsSpeech(text, voiceName, speed, out, false)
+}
+
+// windowsSpeech: strict = fail if that voice isn't installed (instead of using the default
+// voice), for the Sound board's accents, where the wrong voice means the wrong accent.
+func windowsSpeech(text, voiceName string, speed float64, out string, strict bool) error {
 	if runtime.GOOS != "windows" {
 		return errors.New("Windows voices can only be saved on Windows. Pick a 🐦 Mynah voice instead")
 	}
@@ -627,13 +633,17 @@ $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $want = $env:AICM_VOICE
 $words = ($want -replace '^Microsoft\s+','' -split '[\s-]+')[0]
 $v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and ($_.VoiceInfo.Name -eq $want -or ($words -and $_.VoiceInfo.Name -like "*$words*")) } | Select-Object -First 1
-if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }
+if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } elseif ($env:AICM_STRICT -eq "1") { [Console]::Error.WriteLine("The Windows voice $want isn't installed"); exit 3 }
 $s.Rate = [int]$env:AICM_RATE
 $s.SetOutputToWaveFile($env:AICM_OUT)
 $s.Speak([IO.File]::ReadAllText($env:AICM_TEXT, [Text.Encoding]::UTF8))
 $s.Dispose()`
 	c := hiddenCmd("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	c.Env = append(os.Environ(), "AICM_VOICE="+voiceName, "AICM_RATE="+fmt.Sprint(rate), "AICM_OUT="+out, "AICM_TEXT="+tmp.Name())
+	strictEnv := "0"
+	if strict {
+		strictEnv = "1"
+	}
+	c.Env = append(os.Environ(), "AICM_VOICE="+voiceName, "AICM_RATE="+fmt.Sprint(rate), "AICM_OUT="+out, "AICM_TEXT="+tmp.Name(), "AICM_STRICT="+strictEnv)
 	if b, err := c.CombinedOutput(); err != nil {
 		return fmt.Errorf("Windows couldn't save the speech: %s", tailLines(string(b), 2))
 	}

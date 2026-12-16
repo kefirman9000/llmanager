@@ -753,6 +753,8 @@ func (a *App) action(req map[string]any) (any, error) {
 
 	case "voice-info":
 		return a.voiceInfo(), nil
+	case "win-voices":
+		return windowsVoiceList()
 	case "sfx-open":
 		return map[string]string{"dir": sfxDir()}, openSfxDir(str(req, "pack"))
 
@@ -893,7 +895,7 @@ func (a *App) action(req map[string]any) (any, error) {
 
 	case "open-url":
 		u := str(req, "url")
-		for _, ok := range []string{"https://ollama.com/", "https://opencode.ai/", "https://github.com/"} {
+		for _, ok := range []string{"https://ollama.com/", "https://opencode.ai/", "https://github.com/", "https://vb-audio.com/"} {
 			if strings.HasPrefix(u, ok) {
 				return nil, openURL(u)
 			}

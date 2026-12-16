@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.12.0
+
+- **🎙 Live mic** on the Sound board: talk and hear yourself through a deck's effect in real time (pitch, shake, rasp, gate, enhance, gravel, robot, speakers, rooms, echo…). Pick the mic and where the sound goes. **● Record** keeps the clean mic sound in Your recordings, to play through any effect later.
+  - **Use it as a microphone in other apps** (Discord, OBS, Zoom, games): install the free **VB-CABLE** virtual audio cable once (there's a link), pick it under **Send to**, and choose **CABLE Output** as the mic in the other app. **Hear myself too** keeps you in your headphones.
+  - **🎵 Hold music**: mutes your mic and plays a looping tune to whoever's listening. It starts at a random point and fades in and out, and your mic fades back in afterwards. Use the built-in "please hold" tune or your own music file (it loops smoothly), with a volume slider.
+  - **Pads play into the mic**: sounds you press (and auto-play) go to the call too.
+  - **🗣 Accent**: you talk, the app writes down what you said (with Mynah) and says it again into the mic in a voice with another accent, about 1–2 seconds behind. Voices are Windows voices grouped by language (for an Indian accent, add **English (India)** in Windows Settings → Time & language → Speech: Heera, Ravi) or your own Mynah voices. You can also type a line to say it. It can go through the deck's effect.
+- **🎙 Record a session**: the board walks you through every pad (grunt, laugh, yell…) one at a time and stops by itself when you go quiet. Then pick the session as the voice and every pad plays your real recordings, with effects, emotion, variation and Re-voice on top. Pads with no recording yet are dimmed.
+- **Characters**: save everything on a deck (voice, emotion, age, variation, effect, enhance) by name, like "Orc captain", and load it into either deck. **Sound packs for several characters at once**, each in its own folder.
+- **Emotion** (angry, scared, hurt, sad, tired, happy, smug, crazy, with **How much**) and **Age** (child to elderly) for any voice, including recordings.
+- **Bend** (the pitch rises or falls across a sound, with shapes: straight, up then down, down then up, wavy) and **Shake** (a trembling voice).
+- **Variation between takes**, set separately for pitch, length, intensity and effect.
+- **🎯 Match a reference** (in Enhance): pick a recording of a voice you like and its tone and loudness are copied onto your takes, with a **Match** amount.
+- 8 new sounds: **Attack, Oof, Knocked out, Huh?, Aha!, Ew, Yawn, Snore**.
+
 ## 1.11.0
 
 - **Sound board: Enhance** (its own section in Effects, for Voice A and Voice B separately):

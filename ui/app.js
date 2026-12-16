@@ -1583,7 +1583,7 @@ class Reader {
       let d;
       try { d = (await it.p).data; } catch (e) { console.error(e); return next(); }
       if (this.stopped) return;
-      this.audio = SFX.playData(d, () => next(0.1));
+      this.audio = SFX.playData(d, () => next(0.1), true);
       return;
     }
     if (it.sel.startsWith("win:") && it.fx && !voice.winWavBroken) {
@@ -1617,7 +1617,7 @@ class Reader {
     if (this.stopped) { if (got.url) URL.revokeObjectURL(got.url); return; }
     if (got.data) {   // through a voice effect
       highlightPiece(this.key, it.text);
-      this.audio = SFX.playData(got.data, () => next(pauseAfter(it, this.items[0])));
+      this.audio = SFX.playData(got.data, () => next(pauseAfter(it, this.items[0])), true);
       this.prefetch();
       return;
     }
