@@ -1638,11 +1638,17 @@ const SFX = (() => {
     const node = (live.node = new AudioWorkletNode(c, "aicm-live"));
     node.parameters.get("pitch").value = f.pitch + (f.speed !== 1 ? 0 : 0);
     node.parameters.get("shake").value = f.shake; node.parameters.get("rasp").value = f.rasp; node.parameters.get("gate").value = f.gate;
+    node.parameters.get("growl").value = f.growl;
     node.port.onmessage = (e) => { live.level = e.data; const b = el && $("#sfxLiveMeter", el); if (b) b.style.width = Math.min(100, e.data * 140) + "%"; };
     const micGain = (live.micGain = c.createGain());
     micGain.gain.value = live.hold ? 0 : 1;
     src.connect(node);
-    const ch = chain(c, node, { ...f, reverse: false });
+    // Body can't be reshaped live like on takes, so it's imitated with EQ: bigger = fuller and darker.
+    const body = c.createBiquadFilter(), body2 = c.createBiquadFilter(), bs = clamp(f.size, 0.6, 1.6);
+    body.type = "lowshelf"; body.frequency.value = 320; body.gain.value = bs < 1 ? (1 - bs) * 18 : -(bs - 1) * 10;
+    body2.type = "highshelf"; body2.frequency.value = 2800; body2.gain.value = bs < 1 ? -(1 - bs) * 14 : (bs - 1) * 10;
+    node.connect(body); body.connect(body2);
+    const ch = chain(c, body2, { ...f, reverse: false });
     ch.starts.forEach((o) => o.start());
     const vol = c.createGain(); vol.gain.value = Math.min(1.5, f.volume);
     // everything that goes out (your voice, pads, hold music) meets on one bus
@@ -1655,6 +1661,7 @@ const SFX = (() => {
       const a = new Audio(); a.srcObject = md.stream; a.play().catch(() => {}); live.mon = a;
     }
     live.on = true; live.fx = f;
+    if (!fxActive(d.fx) && d.emotion === "neutral" && Math.abs(d.age || 0) < 0.02) toast(`Voice ${"AB"[live.deck]} has no effect yet, so you'll sound like you. Pick an effect in the live panel`, true);
     if (live.hold) holdPlay();
     if (live.accent.on) {
       live.micGain.gain.value = 0;   // your own voice isn't sent: the re-spoken one is
@@ -1811,6 +1818,32 @@ const SFX = (() => {
     };
     tick();
   }
+  // Record a few seconds of what goes out (and the plain mic), to hear yourself as others do.
+  async function liveCapture(secs = 4) {
+    if (!live.on || !live.bus) throw new Error("Go live first");
+    const md = live.ctx.createMediaStreamDestination();
+    live.bus.connect(md);
+    const grab = (stream) => new Promise((res) => {
+      const ch = [], r = new MediaRecorder(stream);
+      r.ondataavailable = (e) => e.data.size && ch.push(e.data);
+      r.onstop = async () => { try { res(await decodeMono(await new Blob(ch, { type: r.mimeType }).arrayBuffer())); } catch { res(new Float32Array(0)); } };
+      r.start(); setTimeout(() => r.stop(), secs * 1000);
+    });
+    const [out, raw] = await Promise.all([grab(md.stream), grab(live.stream)]);
+    try { live.bus.disconnect(md); } catch {}
+    return { out, raw };
+  }
+  async function liveHear() {
+    const b = el && $("#sfxLiveHear", el);
+    if (b) { b.disabled = true; b.textContent = "🔴 Talk now… (4 s)"; }
+    try {
+      const { out } = await liveCapture(4);
+      if (b) b.textContent = "▶ Playing it back…";
+      const was = live.micGain ? live.micGain.gain.value : 1;
+      if (live.micGain) live.micGain.gain.value = 0;   // don't feed the playback back in
+      playData(normalize(trim(out), 0.9), () => { if (live.micGain && !live.hold && !live.accent.on) live.micGain.gain.value = was; if (b) { b.disabled = false; b.textContent = "🎧 Hear what they hear"; } }, true);
+    } catch (e) { toast(e.message || String(e), true); if (b) { b.disabled = false; b.textContent = "🎧 Hear what they hear"; } }
+  }
   let liveTimer = 0;
   function liveRefresh() { if (!live.on) return; clearTimeout(liveTimer); liveTimer = setTimeout(async () => { liveStop(); await liveStart(); }, 250); }
   function liveRecord() {
@@ -1839,6 +1872,7 @@ const SFX = (() => {
         <label class="small muted">Mic <select id="sfxLiveIn"><option value="">Default</option>${ins}</select></label>
         <label class="small muted">Send to <select id="sfxLiveOut"><option value="">Speakers / headphones</option>${outs}</select></label>
         <label class="row small" style="gap:6px"><input type="checkbox" id="sfxLiveMon" ${live.monitor ? "checked" : ""}> Hear myself too</label>
+        <button class="btn sm" id="sfxLiveHear" ${live.on ? "" : "disabled"} title="Records 4 seconds of exactly what goes out, then plays it back. While you talk you also hear your real voice in your own head, which hides the effect.">🎧 Hear what they hear</button>
         <button class="btn sm" id="sfxLiveRec" ${live.on ? "" : "disabled"}>${live.rec && live.rec.state === "recording" ? "■ Stop recording" : "● Record"}</button>
       </div>
       <div class="row wrap" style="gap:8px 12px;align-items:center;margin-top:8px">
@@ -1849,11 +1883,23 @@ const SFX = (() => {
         <input type="file" id="sfxHoldIn" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac" hidden>
       </div>
       ${accentHTML()}
+      ${liveFxHTML()}
       <div class="sfx-meter"><div id="sfxLiveMeter"></div></div>
-      <div class="small muted">Talk and hear yourself through the deck's effect, live. Use headphones, or it will feed back. Live: pitch, shake, rasp, gate, enhance and every effect except Body, Whisper, Growl, Crowd and Speed (those are for takes).</div>
+      <div class="small muted">Talk and hear yourself through the deck's effect, live. Use headphones, or it will feed back. While you talk, your own head carries your real voice too, which hides the effect: press <b>🎧 Hear what they hear</b> to hear exactly what goes out. Live: every effect except Whisper, Crowd and Speed (those are for takes), and Body is imitated.</div>
       <div class="small ${hasCable ? "muted" : ""}" style="margin-top:6px">${hasCable
         ? `<b>As a microphone in other apps:</b> pick the 🎤 cable above under <b>Send to</b>, then choose <b>CABLE Output</b> as the microphone in Discord, OBS, Zoom, your game… Keep this window open while you use it.`
         : `<b>Use it as a microphone in other apps</b> (Discord, OBS, games…): install the free <b>VB-CABLE</b> virtual audio cable once, restart this app, then pick it under <b>Send to</b>. <button class="link small" id="sfxGetCable">Get VB-CABLE</button>`}</div>
+    </div>`;
+  }
+  // Effects for the live voice, right in the live panel (they set the live deck's effect).
+  const LIVE_PRESETS = ["robot", "demon", "monster", "orc", "goblin", "giant", "chipmunk", "alien", "ghost", "cyborg", "walkie", "radio", "phone", "megaphone", "cave", "retro"];
+  function liveFxHTML() {
+    const d = st.decks[live.deck], none = !fxActive(d.fx) && d.emotion === "neutral" && Math.abs(d.age || 0) < 0.02;
+    return `<div class="sfx-livefx">
+      <div class="small ${none ? "sfx-warn" : "muted"}" style="margin-bottom:6px">${none
+        ? `⚠ Voice ${"AB"[live.deck]} has no effect, so you sound just like you. Pick one:`
+        : `Live effect: <b>${esc(fxLabel(d) || "custom")}</b> on Voice ${"AB"[live.deck]}. Change it here, or with the Effects sliders (the panel on the right).`}</div>
+      <div class="chips">${LIVE_PRESETS.map((k) => `<button class="chip ${d.preset === k ? "on" : ""}" data-livefx="${k}">${esc(PRESETS[k][0])}</button>`).join("")}<button class="chip" data-livefx="none">None</button></div>
     </div>`;
   }
   function accentHTML() {
@@ -1894,6 +1940,11 @@ const SFX = (() => {
     $("#sfxLiveOut", el).onchange = (e) => { live.outId = e.target.value; keep(); liveRefresh(); };
     $("#sfxLiveMon", el).onchange = (e) => { live.monitor = e.target.checked; keep(); liveRefresh(); };
     $("#sfxLiveRec", el).onclick = liveRecord;
+    $("#sfxLiveHear", el).onclick = liveHear;
+    el.querySelectorAll("[data-livefx]").forEach((b) => (b.onclick = () => {
+      const keep = st.cur; st.cur = live.deck; setPreset(b.dataset.livefx); st.cur = keep; save(); draw();
+      if (live.on) toast(`Live: ${PRESETS[b.dataset.livefx][0]}. Press 🎧 Hear what they hear to check it`);
+    }));
     if (!live.winList) loadWinList().then(() => drawLive());
     const av = $("#sfxAccVoice", el); av.value = live.accent.voice; if (av.value !== live.accent.voice && live.winList) { live.accent.voice = ""; av.value = ""; }
     const keepAcc = () => { st.accent = live.accent; save(); };
@@ -1943,6 +1994,6 @@ const SFX = (() => {
   }
 
   async function openLive() { live.open = true; if (!live.devices.ins.length) await listDevices(true); draw(); }
-  return { openLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+  return { liveCapture, openLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
     synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();

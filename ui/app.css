@@ -648,3 +648,5 @@ label.chip input { margin: 0; }
 .sfx-accent { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .sfx-acclog { margin: 6px 0; min-height: 18px; }
 .sfx-acclog > div:not(:first-child) { opacity: .55; }
+.sfx-livefx { margin-top: 10px; }
+.sfx-warn { color: var(--warn); font-weight: 600; }

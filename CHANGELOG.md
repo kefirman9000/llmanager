@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.2
+
+- Live mic: effect buttons right in the live panel (Robot, Demon, Monster, Orc, Goblin, Giant, Chipmunk, Alien, Ghost, Cyborg, Walkie-talkie, Radio, Phone, Megaphone, Cave, Retro). If the live voice has no effect, the panel says so (you sounded just like yourself).
+- **🎧 Hear what they hear**: records 4 seconds of exactly what goes out and plays it back. While you talk your own head carries your real voice, which hides the effect, so this is the way to check.
+- Live voices sound more like the presets: **Growl** (an octave below) now works live, and **Body** (bigger or smaller) is imitated live.
+
 ## 1.12.1
 
 - The Sound board is shared with Mynah 1.10.0, which now has it too (🎛 Sound board and 🎙 Live mic in its new top bar). `ui/sfx.js` and `ui/sfx-live.js` are copied into Mynah's `board/` folder.

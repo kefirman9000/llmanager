@@ -4,12 +4,12 @@
 // effects (EQ, warmth, punch, gravel, robot, speakers, rooms…) run as audio nodes after it.
 class LiveVoice extends AudioWorkletProcessor {
   static get parameterDescriptors() {
-    return [{ name: "pitch", defaultValue: 0 }, { name: "shake", defaultValue: 0 }, { name: "rasp", defaultValue: 0 }, { name: "gate", defaultValue: 0 }];
+    return [{ name: "pitch", defaultValue: 0 }, { name: "shake", defaultValue: 0 }, { name: "rasp", defaultValue: 0 }, { name: "gate", defaultValue: 0 }, { name: "growl", defaultValue: 0 }];
   }
   constructor() {
     super();
     this.size = 8192; this.buf = new Float32Array(this.size); this.w = 0; this.ph = 0;
-    this.win = Math.round(sampleRate * 0.05); this.t = 0; this.env = 0; this.g = 1; this.seed = 22222; this.n1 = 0; this.level = 0; this.frame = 0;
+    this.win = Math.round(sampleRate * 0.05); this.win2 = Math.round(sampleRate * 0.07); this.ph2 = 0; this.t = 0; this.env = 0; this.g = 1; this.seed = 22222; this.n1 = 0; this.level = 0; this.frame = 0;
     this.port.onmessage = () => {};
   }
   rnd() { this.seed = (this.seed * 16807) % 2147483647; return this.seed / 2147483647 * 2 - 1; }
@@ -23,7 +23,7 @@ class LiveVoice extends AudioWorkletProcessor {
     const inp = inputs[0] && inputs[0][0], out = outputs[0] && outputs[0][0];
     if (!out) return true;
     if (!inp) { out.fill(0); return true; }
-    const semis = params.pitch[0], shake = params.shake[0], rasp = params.rasp[0], gate = params.gate[0];
+    const semis = params.pitch[0], shake = params.shake[0], rasp = params.rasp[0], gate = params.gate[0], growl = params.growl[0];
     const th = Math.pow(10, (-62 + gate * 30) / 20);
     let lv = 0;
     for (let i = 0; i < out.length; i++) {
@@ -37,6 +37,13 @@ class LiveVoice extends AudioWorkletProcessor {
         this.ph -= Math.floor(this.ph);
         const p2 = (this.ph + 0.5) % 1, g1 = Math.sin(Math.PI * this.ph) ** 2, g2 = Math.sin(Math.PI * p2) ** 2;
         y = this.tap(this.ph * this.win) * g1 + this.tap(p2 * this.win) * g2;
+      }
+      if (growl > 0.01) {   // a second voice an octave below, underneath (monsters, demons, giants)
+        const ratio2 = Math.pow(2, (st - 12) / 12);
+        this.ph2 += (1 - ratio2) / this.win2;
+        this.ph2 -= Math.floor(this.ph2);
+        const q2 = (this.ph2 + 0.5) % 1, h1 = Math.sin(Math.PI * this.ph2) ** 2, h2 = Math.sin(Math.PI * q2) ** 2;
+        y += growl * 0.9 * (this.tap(this.ph2 * this.win2) * h1 + this.tap(q2 * this.win2) * h2);
       }
       const a = Math.abs(x);
       this.env += (a - this.env) * (a > this.env ? 0.02 : 0.0008);
