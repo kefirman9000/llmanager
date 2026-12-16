@@ -337,6 +337,83 @@ const SFX = (() => {
     }
     return y;
   }
+  // ---------- enhance: clean-up and polish ----------
+  // Noise reduction: learn the background hiss from the quietest moments and take it out.
+  function denoise(x, amt) {
+    if (amt < 0.01 || x.length < 4096) return x;
+    const N = 2048, H = 512, half = N / 2, frames = Math.ceil(x.length / H) + 3;
+    const win = new Float64Array(N);
+    for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
+    const specs = [];
+    const re = new Float64Array(N), im = new Float64Array(N);
+    for (let f = 0; f < frames; f++) {
+      const pos = f * H - half;
+      for (let i = 0; i < N; i++) { const k = pos + i; re[i] = (k >= 0 && k < x.length ? x[k] : 0) * win[i]; im[i] = 0; }
+      fft(re, im, false);
+      specs.push([re.slice(0, half + 1), im.slice(0, half + 1)]);
+    }
+    // per-bin noise level: the 15th percentile over time
+    const noise = new Float64Array(half + 1), col = new Float64Array(frames);
+    for (let k = 0; k <= half; k++) {
+      for (let f = 0; f < frames; f++) col[f] = Math.hypot(specs[f][0][k], specs[f][1][k]);
+      const sorted = Array.from(col).sort((a, b) => a - b);
+      noise[k] = sorted[Math.floor(frames * 0.15)];
+    }
+    const out = new Float64Array(frames * H + N), wsum = new Float64Array(frames * H + N), over = 1 + amt * 2.5, floor = 0.12 - amt * 0.09;
+    for (let f = 0; f < frames; f++) {
+      const [sr, si] = specs[f];
+      for (let k = 0; k <= half; k++) {
+        const m = Math.hypot(sr[k], si[k]), g = m > 1e-9 ? Math.max(floor, 1 - (over * noise[k]) / m) : 0;
+        re[k] = sr[k] * g; im[k] = si[k] * g;
+      }
+      for (let k = 1; k < half; k++) { re[N - k] = re[k]; im[N - k] = -im[k]; }
+      fft(re, im, true);
+      const o0 = f * H;
+      for (let i = 0; i < N; i++) { out[o0 + i] += re[i] * win[i]; wsum[o0 + i] += win[i] * win[i]; }
+    }
+    const y = new Float32Array(x.length);
+    for (let i = 0; i < x.length; i++) { const k = i + half; y[i] = out[k] / Math.max(wsum[k], 0.1); }
+    return y;
+  }
+  // Noise gate: silence between sounds (breaths, room) is pulled down smoothly.
+  function gate(x, amt) {
+    if (amt < 0.01) return x;
+    let pk = 0;
+    for (let i = 0; i < x.length; i++) pk = Math.max(pk, Math.abs(x[i]));
+    const th = pk * Math.pow(10, (-46 + amt * 30) / 20), y = new Float32Array(x.length);
+    let env = 0, g = 1;
+    for (let i = 0; i < x.length; i++) {
+      const a = Math.abs(x[i]); env += (a - env) * (a > env ? 0.01 : 0.0004);
+      const want = env > th ? 1 : 0.03;
+      g += (want - g) * (want > g ? 0.01 : 0.0006);
+      y[i] = x[i] * g;
+    }
+    return y;
+  }
+  // De-esser: tames sharp "s" and hiss.
+  function deess(x, amt) {
+    if (amt < 0.01) return x;
+    const f = 5500, q = 0.7, w = (2 * Math.PI * f) / SR, al = Math.sin(w) / (2 * q), c = Math.cos(w), a0 = 1 + al;
+    const b0 = (1 + c) / 2 / a0, b1 = -(1 + c) / a0, b2 = b0, a1 = (-2 * c) / a0, a2 = (1 - al) / a0;
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0, env = 0, envAll = 0;
+    const y = new Float32Array(x.length);
+    for (let i = 0; i < x.length; i++) {
+      const hp = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[i]; y2 = y1; y1 = hp;
+      env += (Math.abs(hp) - env) * 0.01; envAll += (Math.abs(x[i]) - envAll) * 0.01;
+      const ratio = envAll > 1e-6 ? env / envAll : 0, over = Math.max(0, ratio - (0.45 - amt * 0.25));
+      y[i] = x[i] - hp * Math.min(0.9, over * 2.5 * amt);
+    }
+    return y;
+  }
+  // Even loudness: the same perceived level for every take (good for game sound packs).
+  function loudness(x, target = -16) {
+    let s = 0, n = 0;
+    for (let i = 0; i < x.length; i += 2) { const v = x[i]; if (Math.abs(v) > 1e-4) { s += v * v; n++; } }
+    if (!n) return x;
+    const g = Math.pow(10, target / 20) / Math.sqrt(s / n);
+    for (let i = 0; i < x.length; i++) { const v = x[i] * g; x[i] = Math.abs(v) < 0.8 ? v : Math.sign(v) * (0.8 + 0.19 * Math.tanh((Math.abs(v) - 0.8) / 0.19)); }   // soft limit
+    return x;
+  }
   function crush(x, amt) {
     if (amt < 0.01) return x;
     const bits = Math.round(16 - 12 * amt), q = Math.pow(2, bits - 1), hold = 1 + Math.floor(amt * 9), y = new Float32Array(x.length);
@@ -346,7 +423,8 @@ const SFX = (() => {
   }
 
   // ---------- effects ----------
-  const FX0 = { pitch: 0, size: 1, speed: 1, whisper: 0, growl: 0, rasp: 0, breath: false, gravel: 0, crush: 0, robot: 0, warble: 0, crowd: 0,
+  const FX0 = { denoise: 0, gate: 0, deess: 0, low: 0, mid: 0, high: 0, warmth: 0, punch: 0, double: 0, even: false,
+    pitch: 0, size: 1, speed: 1, whisper: 0, growl: 0, rasp: 0, breath: false, gravel: 0, crush: 0, robot: 0, warble: 0, crowd: 0,
     room: "room", reverb: 0, echo: 0, distance: 0, speaker: "none", tone: 0, reverse: false, volume: 1 };
   const ROOMS = { room: ["Small room", 0.5, 0.5, [0.007, 0.013, 0.021]], bathroom: ["Bathroom", 0.9, 0.05, [0.004, 0.006, 0.009, 0.012, 0.015]],
     hall: ["Big hall", 2.2, 0.3, [0.02, 0.035, 0.05]], cave: ["Cave", 3.4, 0.55, [0.03, 0.07, 0.11, 0.16]], cathedral: ["Cathedral", 5, 0.25, [0.04, 0.07, 0.1]],
@@ -386,7 +464,10 @@ const SFX = (() => {
     slowmo: ["Slow motion", "Fun", { speed: 0.55, pitch: -7 }], tiny: ["Tiny", "Fun", { pitch: 12, size: 1.6 }],
   };
   const pc = (v) => Math.round(v * 100) + "%";
+  const fmtDb = (v) => (v > 0 ? "+" : "") + v + " dB";
   const SL = {
+    Enhance: [["denoise", "Clean up", 0, 1, 0.05, (v) => (v < 0.02 ? "off" : pc(v))], ["gate", "Gate", 0, 1, 0.05, (v) => (v < 0.02 ? "off" : pc(v))], ["deess", "De-ess", 0, 1, 0.05, (v) => (v < 0.02 ? "off" : pc(v))],
+      ["low", "Bass", -12, 12, 1, fmtDb], ["mid", "Mids", -12, 12, 1, fmtDb], ["high", "Treble", -12, 12, 1, fmtDb], ["warmth", "Warmth", 0, 1, 0.05, pc], ["punch", "Punch", 0, 1, 0.05, pc], ["double", "Double", 0, 1, 0.05, pc]],
     Voice: [["pitch", "Pitch", -12, 12, 0.5, (v) => { v = Math.round(v * 2) / 2; return (v > 0 ? "+" : "") + v + " st"; }], ["size", "Body", 0.6, 1.6, 0.01, (v) => (v < 0.9 ? "bigger" : v > 1.12 ? "smaller" : "same")],
       ["speed", "Speed", 0.5, 1.6, 0.01, (v) => v.toFixed(2) + "×"], ["whisper", "Whisper", 0, 1, 0.05, pc], ["growl", "Growl", 0, 1, 0.05, pc], ["rasp", "Rasp", 0, 1, 0.05, pc]],
     Texture: [["gravel", "Gravel", 0, 1, 0.05, pc], ["crush", "8-bit", 0, 1, 0.05, pc], ["robot", "Robot", 0, 1, 0.05, pc], ["warble", "Warble", 0, 1, 0.05, pc],
@@ -395,6 +476,9 @@ const SFX = (() => {
     Mix: [["tone", "Tone", -1, 1, 0.05, (v) => (v < -0.02 ? "darker" : v > 0.02 ? "brighter" : "normal")], ["volume", "Volume", 0, 1.5, 0.05, pc]],
   };
   const ALLSL = Object.values(SL).flat();
+  const ENH = new Set(SL.Enhance.map((x) => x[0]).concat(["even"]));
+  // One click: a cleaner, fuller, punchier voice at an even level.
+  const AUTO_ENHANCE = { denoise: 0.35, gate: 0.25, deess: 0.35, low: 2, mid: 0, high: 3, warmth: 0.25, punch: 0.45, double: 0, even: true };
   function fixFx(f) {
     f = { ...FX0, ...(f || {}) };
     if (f.radio > 0.3 && f.speaker === "none") f.speaker = "radio";   // effects saved by 1.9.0
@@ -413,7 +497,7 @@ const SFX = (() => {
     }
     const j = (k, a, b, amt) => (f[k] = clamp(f[k] + (r() * 2 - 1) * amt * (b - a), a, b));
     const amt = 0.08 + wild * 0.35;
-    for (const [k, , a, b] of ALLSL) if (k !== "volume") j(k, a, b, k === "pitch" || k === "size" || k === "speed" ? amt : amt * (f[k] > 0.02 || r() < wild * 0.3 ? 1 : 0));
+    for (const [k, , a, b] of ALLSL) if (k !== "volume" && !ENH.has(k)) j(k, a, b, k === "pitch" || k === "size" || k === "speed" ? amt : amt * (f[k] > 0.02 || r() < wild * 0.3 ? 1 : 0));
     if (r() < wild * 0.25) f.speaker = pick(r, Object.keys(SPEAKERS));
     if (r() < wild * 0.35) f.room = pick(r, Object.keys(ROOMS));
     f.breath = r() < 0.3 ? !f.breath : f.breath;
@@ -452,6 +536,22 @@ const SFX = (() => {
     const link = (n) => { node.connect(n); node = n; return n; };
     const bq = (type, freq, q, gain) => { const b = c.createBiquadFilter(); b.type = type; b.frequency.value = freq; if (q) b.Q.value = q; if (gain) b.gain.value = gain; return b; };
     const shaper = (k) => { const w = c.createWaveShaper(); w.curve = driveCurve(k); w.oversample = "4x"; return w; };
+    // enhance first: EQ, warmth, punch
+    link(bq("highpass", 70, 0.7));   // rumble out
+    if (Math.abs(f.low) > 0.4) link(bq("lowshelf", 140, 0, f.low));
+    if (Math.abs(f.mid) > 0.4) link(bq("peaking", 1100, 0.8, f.mid));
+    if (Math.abs(f.high) > 0.4) link(bq("highshelf", 5000, 0, f.high));
+    if (f.warmth > 0.01) {
+      link(bq("lowshelf", 260, 0, f.warmth * 4)); link(bq("highshelf", 9000, 0, -f.warmth * 3));
+      const pre = c.createGain(); pre.gain.value = 1 + f.warmth * 1.5; link(pre); link(shaper(f.warmth * 0.12));
+      const post = c.createGain(); post.gain.value = 1 / (1 + f.warmth * 1.2); link(post);
+    }
+    if (f.punch > 0.01) {
+      const k = c.createDynamicsCompressor();
+      k.threshold.value = -12 - f.punch * 26; k.ratio.value = 2 + f.punch * 6; k.knee.value = 8; k.attack.value = 0.004 + (1 - f.punch) * 0.01; k.release.value = 0.12;
+      link(k);
+      const mk = c.createGain(); mk.gain.value = Math.pow(10, (f.punch * 10) / 20); link(mk);
+    }
     if (f.gravel > 0.01) {
       const pre = c.createGain(); pre.gain.value = 1 + f.gravel * 4; link(pre); link(shaper(f.gravel));
       const post = c.createGain(); post.gain.value = 1 / (1 + f.gravel * 2); link(post);
@@ -524,7 +624,8 @@ const SFX = (() => {
   // Every effect on a sound (Float32Array, 44.1 kHz). extraSemis: the take's random variation.
   async function applyFx(data, fx, extraSemis = 0, seed = 1) {
     const f = fixFx(fx);
-    let x = f.reverse ? data.slice().reverse() : data;
+    let x = deess(gate(denoise(data, f.denoise), f.gate), f.deess);
+    if (f.reverse) x = x.slice().reverse();
     x = voiceChange(x, { pitch: f.pitch + extraSemis, size: f.size, speed: f.speed, whisper: f.whisper, growl: f.growl });
     x = rasp(x, f.rasp, seed);
     if (f.breath) {
@@ -542,6 +643,7 @@ const SFX = (() => {
     const srcs = [];
     const add = (rate, at, gain) => { const s = oc.createBufferSource(), g = oc.createGain(); s.buffer = b; s.playbackRate.value = rate; g.gain.value = gain; s.connect(g); g.connect(mix); srcs.push([s, at]); };
     add(1, 0, 1);
+    if (f.double > 0.02) { add(Math.pow(2, 0.09 / 12), 0.017, f.double * 0.7); add(Math.pow(2, -0.08 / 12), 0.026, f.double * 0.55); }   // a tight double: fuller, like two takes
     const r = rng(seed + 9);
     for (let k = 0; k < crowdN; k++) add(Math.pow(2, ((r() * 2 - 1) * (0.2 + 0.3 * r())) / 12), 0.012 + r() * 0.05, 0.75);   // other voices, a little off
     const ch = chain(oc, mix, f);
@@ -549,6 +651,7 @@ const SFX = (() => {
     const res = await oc.startRendering();
     let out = crush(res.getChannelData(0).slice(), f.crush);
     out = trim(out, true);
+    if (f.even) { out = loudness(out, -16 + 6 * (Math.min(1.5, f.volume) - 1) - f.distance * 7); return out; }
     return normalize(out, 0.9 * Math.min(1, f.volume) * (1 - f.distance * 0.55));
   }
   const fxActive = (f) => { f = fixFx(f); return Object.keys(FX0).some((k) => (typeof FX0[k] === "number" ? Math.abs(f[k] - FX0[k]) > 0.01 : f[k] !== FX0[k] && !(k === "room" && f.reverb < 0.01 && f.distance < 0.01))); };
@@ -636,6 +739,7 @@ const SFX = (() => {
     st.decks = [a, { ...DECK0(), voice: "brute", synth: { ...VOICES.brute }, fx: fixFx(PRESETS.orc[2]), preset: "orc" }];
   }
   st.decks.forEach((d) => (d.fx = fixFx(d.fx)));
+  st.layer = { on: false, balance: 0.5, offset: 0, ...(saved.layer || {}) };
   st.cur = saved.cur === 1 ? 1 : 0;
   const D = () => st.decks[st.cur];
   const save = () => { try { localStorage.setItem("sfxState", JSON.stringify(st)); } catch {} };
@@ -652,6 +756,10 @@ const SFX = (() => {
     const src = o.src || d.src, fx = o.fx || d.fx, vr = o.variation ?? d.variation;
     const I = clamp((o.intensity ?? d.intensity) + (r() - 0.5) * vr * 0.3, 0, 1), L = o.length ?? d.length;
     let raw;
+    if (!o.clip && src === "rec") {
+      if (!clips.length) throw new Error(`Voice ${"AB"[st.decks.indexOf(d)] || ""} has no recordings yet`);
+      o = { ...o, clip: clips[Math.floor(r() * clips.length)] };
+    }
     if (o.clip) raw = o.clip.data;
     else if (src === "synth") {
       const v = { ...(o.synth || d.synth) };
@@ -661,6 +769,18 @@ const SFX = (() => {
     const rv = o.revoice !== undefined ? o.revoice : d.revoice;
     if (rv && canRevoice()) raw = await revoice(raw, rv, src !== "synth" || !!o.clip);
     return applyFx(raw, fx, (r() * 2 - 1) * vr * 2, seed);
+  }
+
+  // Layer A + B: the same sound from both decks, mixed into one (a human yell over a monster growl…).
+  async function layerTake(id, o = {}) {
+    const L = st.layer;
+    const [a, b] = await Promise.all([0, 1].map((k) => makeTake(id, { ...o, deck: st.decks[k], fx: o.fxs ? o.fxs[k] : undefined })));
+    const off = Math.round(Math.abs(L.offset) * SR), ga = Math.min(1, 2 * (1 - L.balance)), gb = Math.min(1, 2 * L.balance);
+    const oa = L.offset < 0 ? off : 0, ob = L.offset > 0 ? off : 0;
+    const out = new Float32Array(Math.max(a.length + oa, b.length + ob));
+    for (let i = 0; i < a.length; i++) out[i + oa] += a[i] * ga;
+    for (let i = 0; i < b.length; i++) out[i + ob] += b[i] * gb;
+    return (o.fxs ? o.fxs[0] : st.decks[0].fx).even || st.decks[1].fx.even ? loudness(out) : normalize(out, 0.9);
   }
 
   // ---------- playing and saving ----------
@@ -747,7 +867,10 @@ const SFX = (() => {
     if (!pool.length) throw new Error("Record or add a sound first");
     const p = pool[Math.floor(Math.random() * pool.length)];
     const fx = d.jam.randomFx ? randomFx(d.fx, d.jam.wild) : d.fx;
-    const data = await makeTake(p.id, { deck: d, fx, clip: p.clip, force: d.src !== "synth" && Math.random() < 0.5 });
+    const layered = st.layer.on && !p.clip && st.decks[1 - k].src !== "rec";
+    const data = layered
+      ? await layerTake(p.id, { force: Math.random() < 0.5, fxs: k === 0 ? [fx, st.decks[1].fx] : [st.decks[0].fx, fx] })
+      : await makeTake(p.id, { deck: d, fx, clip: p.clip, force: d.src !== "synth" && Math.random() < 0.5 });
     const s = p.clip ? { label: p.clip.name, emoji: "🎙" } : byId[p.id];
     return { id: p.clip ? "rec" : p.id, label: s.label, emoji: s.emoji, data, fx, deck: k, src: srcName(d), fxName: d.jam.randomFx ? "random effect" : fxLabel(d) };
   }
@@ -838,6 +961,7 @@ const SFX = (() => {
   const FMT = {
     intensity: (x) => (x < 0.35 ? "soft" : x < 0.7 ? "medium" : "extreme"), length: (x) => x.toFixed(2) + "×", variation: (x) => (x < 0.05 ? "same every time" : pc(x)),
     "s.pitch": (x) => Math.round(x) + " Hz", "s.size": (x) => (x < 0.9 ? "big" : x > 1.2 ? "small" : "normal"), "s.rough": pc, "s.breath": pc,
+    "layer.balance": (x) => (x < 0.45 ? "more A" : x > 0.55 ? "more B" : "even"), "layer.offset": (x) => (Math.abs(x) < 0.005 ? "together" : x > 0 ? Math.round(x * 1000) + " ms after A" : Math.round(-x * 1000) + " ms before A"),
     "jam.wild": (x) => (x < 0.25 ? "subtle" : x < 0.6 ? "varied" : "wild"), "jam.gap": (x) => x.toFixed(1) + " s",
   };
   for (const [k, , , , , f] of ALLSL) FMT["fx." + k] = f;
@@ -889,7 +1013,10 @@ const SFX = (() => {
             <div class="sfx-now"></div>
             <button class="btn sm sfx-keep" title="Put the effect of the sound playing now on this deck's sliders">🎚 Keep this effect</button>
           </div>
-          <div class="small muted" style="margin:2px 0 10px">Both decks can play at once: start Voice A, switch to Voice B and start it too.</div>
+          <div class="sfx-layer">
+            <label class="row small" style="gap:6px" title="Every pad plays the sound from Voice A and Voice B mixed together, as one take: a human yell over a monster growl, a crowd of two different creatures…"><input type="checkbox" id="sfxLayer" ${st.layer.on ? "checked" : ""}> <b>🔗 Layer A + B</b> into one sound</label>
+            ${st.layer.on ? slider("layer.balance", "Balance", 0, 1, 0.05, st.layer.balance, FMT["layer.balance"]) + slider("layer.offset", "B starts", -0.3, 0.3, 0.01, st.layer.offset, FMT["layer.offset"]) : `<span class="small faint">Or keep them apart: both decks can ▶ Start at once.</span>`}
+          </div>
           ${padsHTML(d)}
           <div class="sfx-say" ${d.src === "synth" || d.src === "rec" ? "hidden" : ""}><input id="sfxText" placeholder="Or type any sound for this voice to say, e.g. Hrrraaagh!"><button class="btn sm" id="sfxSay">▶ Say it</button></div>
           <canvas id="sfxWave" height="70"></canvas>
@@ -907,6 +1034,8 @@ const SFX = (() => {
           <div class="sfx-box"><div class="sfx-bt">Effects <span class="spacer"></span><button class="link small" id="sfxResetFx">Reset</button>&nbsp;·&nbsp;<button class="link small" id="sfxSaveFx">★ Save</button></div>
             ${presetsHTML(d)}
             ${Object.entries(SL).map(([g, list]) => `<div class="sfx-sub">${g}</div>` + list.map(([kk, l, a, b, s, fm]) => slider("fx." + kk, l, a, b, s, f[kk], fm)).join("") +
+              (g === "Enhance" ? `<label class="row small" style="gap:8px;margin:2px 0 0 72px" title="Every take at the same loudness: good for game sound packs"><input type="checkbox" id="sfxEven" ${f.even ? "checked" : ""}> Even loudness</label>
+                <div class="row" style="gap:6px;margin:6px 0 0 72px"><button class="btn sm" id="sfxAuto" title="Clean up, de-ess, a little warmth, punch and treble, even loudness">✨ Auto enhance</button><button class="btn sm ghost" id="sfxEnhOff">Off</button></div>` : "") +
               (g === "Voice" ? `<label class="row small" style="gap:8px;margin:2px 0 0 72px"><input type="checkbox" id="sfxBreath" ${f.breath ? "checked" : ""}> Breath in before</label>` : "") +
               (g === "Space" ? `<label class="sfx-sl" style="grid-template-columns:64px 1fr"><span>Place</span><select id="sfxRoom">${Object.entries(ROOMS).map(([rk, r]) => `<option value="${rk}">${esc(r[0])}</option>`).join("")}</select></label>
                 <label class="sfx-sl" style="grid-template-columns:64px 1fr"><span>Speaker</span><select id="sfxSpeaker">${Object.entries(SPEAKERS).map(([sk, n]) => `<option value="${sk}">${esc(n)}</option>`).join("")}</select></label>` : "") +
@@ -938,7 +1067,9 @@ const SFX = (() => {
   function setPreset(key) {
     const d = D();
     d.preset = key;
-    d.fx = key.startsWith("custom:") ? fixFx(custom[key.slice(7)]) : fixFx((PRESETS[key] || PRESETS.none)[2]);
+    const keep = {};
+    for (const k of ENH) keep[k] = d.fx[k];   // the enhance settings stay when you switch effects
+    d.fx = key.startsWith("custom:") ? fixFx(custom[key.slice(7)]) : fixFx({ ...(PRESETS[key] || PRESETS.none)[2], ...keep });
     save(); draw();
   }
   function fxChanged() { const d = D(); d.preset = "custom"; el.querySelectorAll("[data-preset]").forEach((c) => c.classList.remove("on")); save(); }
@@ -972,6 +1103,7 @@ const SFX = (() => {
       if (k.startsWith("fx.")) { d.fx[k.slice(3)] = v; fxChanged(); }
       else if (k.startsWith("s.")) { d.synth[k.slice(2)] = v; d.voice = ""; el.querySelectorAll("[data-voice]").forEach((c) => c.classList.remove("on")); }
       else if (k.startsWith("jam.")) d.jam[k.slice(4)] = v;
+      else if (k.startsWith("layer.")) st.layer[k.slice(6)] = v;
       else d[k] = v;
       const lab = $(`[data-v="${k}"]`, el);
       if (lab) lab.textContent = (FMT[k] || pc)(v);
@@ -991,6 +1123,10 @@ const SFX = (() => {
     el.querySelectorAll("[data-voice]").forEach((b) => (b.onclick = () => { d.voice = b.dataset.voice; d.synth = { ...VOICES[d.voice] }; save(); draw(); }));
     $("#sfxBreath", el).onchange = (e) => { d.fx.breath = e.target.checked; fxChanged(); };
     $("#sfxRev", el).onchange = (e) => { d.fx.reverse = e.target.checked; fxChanged(); };
+    $("#sfxEven", el).onchange = (e) => { d.fx.even = e.target.checked; fxChanged(); };
+    $("#sfxAuto", el).onclick = () => { Object.assign(d.fx, AUTO_ENHANCE); if (d.src === "synth") d.fx.denoise = 0; fxChanged(); draw(); fire(d.last || "grunt"); };
+    $("#sfxEnhOff", el).onclick = () => { for (const k of ENH) d.fx[k] = FX0[k]; fxChanged(); draw(); };
+    $("#sfxLayer", el).onchange = (e) => { st.layer.on = e.target.checked; save(); draw(); };
     $("#sfxRoom", el).onchange = (e) => { d.fx.room = e.target.value; if (d.fx.reverb < 0.05) { d.fx.reverb = 0.4; } fxChanged(); draw(); };
     $("#sfxSpeaker", el).onchange = (e) => { d.fx.speaker = e.target.value; fxChanged(); };
     $("#sfxSaveFx", el).onclick = () => {
@@ -1093,11 +1229,12 @@ const SFX = (() => {
     if (id !== "custom") d.last = id;
     if (slow) { busy.add(key); pad && pad.classList.add("busy"); }
     try {
-      const data = await makeTake(id === "custom" ? "grunt" : id, { force, text });
+      const data = st.layer.on && id !== "custom" ? await layerTake(id, { force }) : await makeTake(id === "custom" ? "grunt" : id, { force, text });
       if (pad) { pad.classList.add("hit"); setTimeout(() => pad.classList.remove("hit"), 160); }
       lastPlay = playData(data);
       const s = byId[id] || { label: text || "Sound", emoji: "💬", id: "custom" };
-      addTake({ id: s.id, label: s.label, emoji: s.emoji, data, fx: { ...d.fx }, deck: k, src: srcName(d), fxName: fxLabel(d) });
+      if (st.layer.on && id !== "custom") addTake({ id: s.id, label: s.label, emoji: s.emoji, data, fx: { ...d.fx }, deck: k, src: "A + B", fxName: [0, 1].map((i) => fxLabel(st.decks[i]) || "plain").join(" + ") });
+      else addTake({ id: s.id, label: s.label, emoji: s.emoji, data, fx: { ...d.fx }, deck: k, src: srcName(d), fxName: fxLabel(d) });
       drawWave(data);
     } catch (e) { toast(e.message || String(e), true); }
     finally { busy.delete(key); pad && pad.classList.remove("busy"); }
@@ -1223,6 +1360,6 @@ const SFX = (() => {
     playData(d);
   }
 
-  return { toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+  return { denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
     synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();

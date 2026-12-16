@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.11.0
+
+- **Sound board: Enhance** (its own section in Effects, for Voice A and Voice B separately):
+  - **Clean up** (noise reduction: learns the background hiss and takes it out), **Gate** (quiets the gaps between sounds), **De-ess** (tames sharp "s" and hiss).
+  - **Bass**, **Mids** and **Treble** (±12 dB), **Warmth** (fuller, rounder, a touch of tape), **Punch** (a compressor: more present and even) and **Double** (a tight second take underneath: fuller).
+  - **Even loudness**: every take at the same level, so a sound pack doesn't jump between quiet and loud.
+  - **✨ Auto enhance**: one click for clean, warm, punchy and even. **Off** clears just the enhance settings.
+  - Switching effect presets keeps your enhance settings.
+- **🔗 Layer A + B**: every pad plays the sound from Voice A and Voice B mixed into one take, with **Balance** and **B starts** (up to 300 ms before or after A). Use it for a human yell over a monster growl, or two creatures at once. Auto-play and the takes list work with it too.
+
 ## 1.10.1
 
 - Re-voicing on the Sound board needs Mynah 1.9.1 (Settings → Voice → Update Mynah).

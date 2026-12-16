@@ -635,3 +635,5 @@ main.chatmode { padding: 0; overflow: hidden; }
 .sfx.drop { outline: 3px dashed var(--accent); outline-offset: -6px; }
 .sfx-recstate { margin: 12px 0 4px; font-weight: 600; min-height: 22px; }
 .rec-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--bad); margin-right: 6px; animation: blink 1s infinite; }
+.sfx-layer { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; margin: 2px 0 12px; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 12px; }
+.sfx-layer .sfx-sl { width: 250px; margin: 0; }
