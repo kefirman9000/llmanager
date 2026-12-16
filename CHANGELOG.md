@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.13.0
+
+- Sound board: **⌨ Hotkeys in other apps** (an on/off switch, off by default; Windows). Play pads and control the live mic from a game, Discord, anything: **Ctrl+Alt+1–0** plays pads 1–10 of the open voice, **R** plays a random pad, **S** starts or stops auto-play, **L** goes live or stops, **M** mutes the live mic, **H** toggles hold music. Or use **Ctrl+Shift** instead, if another app already uses Ctrl+Alt. The setting is remembered.
+- Live mic: **🔇 Mute** (your voice only; pads, hold music and accents still go out).
+
 ## 1.12.2
 
 - Live mic: effect buttons right in the live panel (Robot, Demon, Monster, Orc, Goblin, Giant, Chipmunk, Alien, Ghost, Cyborg, Walkie-talkie, Radio, Phone, Megaphone, Cave, Retro). If the live voice has no effect, the panel says so (you sounded just like yourself).

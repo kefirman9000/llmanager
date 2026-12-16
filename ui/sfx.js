@@ -1047,6 +1047,72 @@ const SFX = (() => {
     const keep = $(".sfx-keep", box); if (keep) keep.disabled = !j.now;
   }
 
+  // ---------- hotkeys that work in any app (a game, Discord…) ----------
+  const hot = { on: false, mods: (saved.hot && saved.hot.mods) || "ctrl+alt", seq: -1, looping: false, err: "" };
+  const HOT_KEYS = [["1–0", "pads 1–10 of the open voice"], ["R", "a random pad"], ["S", "start / stop auto-play"], ["L", "go live / stop"], ["M", "mute the live mic"], ["H", "hold music"]];
+  const modsLabel = () => (hot.mods === "ctrl+shift" ? "Ctrl+Shift" : "Ctrl+Alt");
+  async function hotSet(on) {
+    try {
+      const r = await act("sfx-hotkeys", { on, mods: hot.mods });
+      hot.on = !!(r && r.on); hot.err = on && !hot.on ? "Couldn't turn them on" : "";
+      if (r && typeof r.seq === "number" && hot.seq < 0) hot.seq = r.seq;
+    } catch (e) { hot.on = false; hot.err = e.message || String(e); }
+    st.hot = { on: hot.on, mods: hot.mods }; save();
+    if (hot.on) hotLoop();
+    drawHot();
+  }
+  async function hotLoop() {
+    if (hot.looping) return;
+    hot.looping = true;
+    while (hot.on) {
+      try {
+        const r = await fetch("/api/sfx/hotkeys/wait?since=" + Math.max(0, hot.seq), { headers: { "X-AICM-Token": TOKEN } });
+        if (!r.ok) { await new Promise((z) => setTimeout(z, 2000)); continue; }
+        const j = await r.json();
+        if (hot.seq < 0) { hot.seq = j.seq; continue; }
+        for (const e of j.events || []) if (e.seq > hot.seq) hotFire(e.name);
+        hot.seq = Math.max(hot.seq, j.seq);
+      } catch { await new Promise((z) => setTimeout(z, 2000)); }
+    }
+    hot.looping = false;
+  }
+  function hotFire(name) {
+    const d = D();
+    if (name.startsWith("pad")) {
+      const i = +name.slice(3) - 1;
+      if (d.src === "rec") { const lc = loose(); if (lc[i]) fireClip(lc[i].id); }
+      else if (SOUNDS[i]) fire(SOUNDS[i].id);
+    } else if (name === "random") {
+      if (d.src === "rec") { const lc = loose(); if (lc.length) fireClip(lc[Math.floor(Math.random() * lc.length)].id); }
+      else fire(SOUNDS[Math.floor(Math.random() * SOUNDS.length)].id);
+    } else if (name === "auto") jams[st.cur].on ? jamStop(st.cur) : jamStart(st.cur);
+    else if (name === "live") live.on ? liveStop() : liveStart();
+    else if (name === "mute") { if (live.on) muteToggle(); }
+    else if (name === "hold") { if (live.on) holdToggle(); }
+  }
+  function hotHTML() {
+    return `<div class="sfx-box" id="sfxHot"><div class="sfx-bt">⌨ Hotkeys in other apps</div>
+      <label class="row small" style="gap:8px"><input type="checkbox" id="sfxHotOn" ${hot.on ? "checked" : ""}> On: play pads and control the live mic from a game, Discord…</label>
+      <label class="small muted" style="display:block;margin-top:6px">Keys <select id="sfxHotMods"><option value="ctrl+alt">Ctrl + Alt + key</option><option value="ctrl+shift">Ctrl + Shift + key</option></select></label>
+      <div class="small muted" style="margin-top:6px">${HOT_KEYS.map(([k, w]) => `<div><kbd>${modsLabel()}+${k}</kbd> ${esc(w)}</div>`).join("")}</div>
+      ${hot.err ? `<div class="small sfx-warn" style="margin-top:6px">${esc(hot.err)}</div>` : ""}
+      <div class="small faint" style="margin-top:6px">Keep this window open (it can be minimized). Pads go into the call when Live mic is on.</div>
+    </div>`;
+  }
+  function drawHot() {
+    const box = el && $("#sfxHot", el);
+    if (!box) return;
+    box.outerHTML = hotHTML();
+    wireHot();
+  }
+  function wireHot() {
+    if (!el || !$("#sfxHot", el)) return;
+    $("#sfxHotMods", el).value = hot.mods;
+    $("#sfxHotOn", el).onchange = (e) => hotSet(e.target.checked);
+    $("#sfxHotMods", el).onchange = (e) => { hot.mods = e.target.value; if (hot.on) hotSet(true); else { st.hot = { on: false, mods: hot.mods }; save(); drawHot(); } };
+  }
+  if (saved.hot && saved.hot.on) setTimeout(() => hotSet(true), 1500);   // back on after a restart
+
   // ---------- the board ----------
   let el = null, lastPlay = null, clipsLoaded = false;
   function isOpen() { return !!(el && !el.hidden); }
@@ -1181,6 +1247,7 @@ const SFX = (() => {
             <div class="row wrap" style="gap:6px;margin-top:8px"><button class="btn sm primary" id="sfxMakePack">📦 Make a sound pack…</button><button class="btn sm" id="sfxOpen">📂 Open folder</button></div>
             <div class="small faint" style="margin-top:6px">WAV files go to ${SAVE_WHERE}.</div>
           </div>
+          ${hotHTML()}
           ${HOST !== "aicm" ? "" : `<div class="sfx-box"><div class="sfx-bt">Use in chat</div>
             <div class="small muted">Put Voice ${"AB"[k]}'s effect on a character's voice (or a voice in every chat) when replies are read aloud.</div>
             <div class="row" style="gap:6px;margin-top:6px"><select id="sfxUseOn" style="flex:1"><option value="">Pick a character or voice…</option>${chatChars}${vlist}</select><button class="btn sm" id="sfxUse">Use</button></div>
@@ -1196,7 +1263,7 @@ const SFX = (() => {
     const rvs = $("#sfxRevoice", el); if (rvs) rvs.value = d.revoice || "";
     $("#sfxEmo", el).value = d.emotion; $("#sfxShape", el).value = f.shape;
     if (d.charName && chars[d.charName]) $("#sfxChar", el).value = "";
-    wireLive();
+    wireLive(); wireHot();
     if (HOST === "aicm") $("#sfxChatSrc", el).value = st.chatSrc;
     wire();
     drawJam(0); drawJam(1);
@@ -1614,7 +1681,7 @@ const SFX = (() => {
   }
 
   // ---------- live mic: talk through a deck's effect, and send it to other apps ----------
-  const live = { accent: { on: false, voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0, inId: saved.liveIn || "", outId: saved.liveOut || "", monitor: saved.liveMon ?? true, open: false, devices: { ins: [], outs: [] } };
+  const live = { muted: false, accent: { on: false, voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0, inId: saved.liveIn || "", outId: saved.liveOut || "", monitor: saved.liveMon ?? true, open: false, devices: { ins: [], outs: [] } };
   const isCable = (label) => /cable input|vb-audio|voicemeeter input|virtual/i.test(label || "");
   async function listDevices(ask) {
     try {
@@ -1641,7 +1708,7 @@ const SFX = (() => {
     node.parameters.get("growl").value = f.growl;
     node.port.onmessage = (e) => { live.level = e.data; const b = el && $("#sfxLiveMeter", el); if (b) b.style.width = Math.min(100, e.data * 140) + "%"; };
     const micGain = (live.micGain = c.createGain());
-    micGain.gain.value = live.hold ? 0 : 1;
+    micGain.gain.value = live.hold || live.muted ? 0 : 1;
     src.connect(node);
     // Body can't be reshaped live like on takes, so it's imitated with EQ: bigger = fuller and darker.
     const body = c.createBiquadFilter(), body2 = c.createBiquadFilter(), bs = clamp(f.size, 0.6, 1.6);
@@ -1734,9 +1801,15 @@ const SFX = (() => {
       const { s, g } = live.holdSrc, t = live.ctx.currentTime;
       g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(0, t + 1.8);   // fade out
       setTimeout(() => { try { s.stop(); } catch {} }, 1900);
-      live.micGain.gain.setTargetAtTime(1, t + 1.2, 0.15);   // your mic fades back in as the music goes
+      if (!live.muted) live.micGain.gain.setTargetAtTime(1, t + 1.2, 0.15);   // your mic fades back in as the music goes
     }
     live.holdSrc = null;
+  }
+  function muteToggle() {
+    live.muted = !live.muted;
+    if (live.micGain && live.ctx && !live.hold && !live.accent.on) live.micGain.gain.setTargetAtTime(live.muted ? 0 : 1, live.ctx.currentTime, 0.03);
+    drawLive();
+    if (!isOpen() || document.hidden) toast(live.muted ? "🔇 Live mic muted" : "🎙 Live mic on");
   }
   function holdToggle() {
     live.hold = !live.hold;
@@ -1876,6 +1949,7 @@ const SFX = (() => {
         <button class="btn sm" id="sfxLiveRec" ${live.on ? "" : "disabled"}>${live.rec && live.rec.state === "recording" ? "■ Stop recording" : "● Record"}</button>
       </div>
       <div class="row wrap" style="gap:8px 12px;align-items:center;margin-top:8px">
+        <button class="btn sm ${live.muted ? "danger" : ""}" id="sfxMute" ${live.on ? "" : "disabled"} title="Mute your voice (pads, hold music and accents still go out)">${live.muted ? "🔇 Unmute" : "🔇 Mute"}</button>
         <button class="btn sm ${live.hold ? "danger" : ""}" id="sfxHold" title="Mute the mic and play hold music to whoever's listening">${live.hold ? "■ End hold music" : "🎵 Hold music"}</button>
         <label class="small muted">Music <select id="sfxHoldPick"><option value="">Built-in "please hold" tune</option>${loose().map((c) => `<option value="${esc(c.id)}">🎙 ${esc(c.name)}</option>`).join("")}<option value="__add">Add a music file…</option></select></label>
         <label class="sfx-sl" style="width:220px;margin:0"><span>Volume</span><input type="range" id="sfxHoldVol" min="0" max="1" step="0.05" value="${live.holdVol}"><b>${pc(live.holdVol)}</b></label>
@@ -1954,6 +2028,7 @@ const SFX = (() => {
     const say = () => { const t = $("#sfxAccText", el).value.trim(); if (!t) return; if (!live.accent.voice) return toast("Pick a voice first", true); $("#sfxAccText", el).value = ""; respeak(t); };
     $("#sfxAccSay", el).onclick = say; $("#sfxAccText", el).onkeydown = (e) => { if (e.key === "Enter") say(); };
     $("#sfxHold", el).onclick = holdToggle;
+    $("#sfxMute", el).onclick = muteToggle;
     const hp = $("#sfxHoldPick", el); hp.value = live.holdClip; if (hp.value !== live.holdClip) { live.holdClip = ""; hp.value = ""; }
     hp.onchange = (e) => {
       if (e.target.value === "__add") { e.target.value = live.holdClip; $("#sfxHoldIn", el).click(); return; }

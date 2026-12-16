@@ -71,6 +71,7 @@ func (a *App) routes(ui fs.FS) http.Handler {
 	api("/api/voice/win-wav", a.handleWinWAV)
 	api("/api/sfx/save", a.handleSfxSave)
 	api("/api/voice/convert", a.handleVoiceConvert)
+	api("/api/sfx/hotkeys/wait", a.handleHotkeyWait)
 	api("/api/upload", a.handleUpload)
 	api("/api/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {

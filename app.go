@@ -753,6 +753,9 @@ func (a *App) action(req map[string]any) (any, error) {
 
 	case "voice-info":
 		return a.voiceInfo(), nil
+	case "sfx-hotkeys":
+		on, _ := req["on"].(bool)
+		return setHotkeys(on, str(req, "mods"))
 	case "win-voices":
 		return windowsVoiceList()
 	case "sfx-open":
