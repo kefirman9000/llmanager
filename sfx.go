@@ -10,9 +10,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // sfxDir is where Sound board sounds go: Documents\Game Voice Sounds.
@@ -69,6 +71,40 @@ func (a *App) handleWinWAV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(b)
+}
+
+// handleVoiceConvert sends a short sound (WAV) to Mynah's voice changer:
+// ?voice=NAME -> the same sound in that voice.
+func (a *App) handleVoiceConvert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 40<<20))
+	if err != nil {
+		jsonError(w, 400, "the sound is too big")
+		return
+	}
+	st := mynahStatus()
+	if st == nil {
+		jsonError(w, http.StatusServiceUnavailable, "Mynah isn't running.")
+		return
+	}
+	if !st.can("convert") {
+		jsonError(w, http.StatusServiceUnavailable, "Re-voicing needs Mynah 1.7.1 or newer: Settings → Voice → Update Mynah.")
+		return
+	}
+	// The first time, Mynah downloads its voice changer (about 1 GB).
+	resp, err := mynahRequest("POST", "/api/convert?voice="+url.QueryEscape(r.URL.Query().Get("voice")), body, 30*time.Minute)
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, "Mynah stopped answering.")
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 100<<20))
 }
 
 // sfxName makes a file or folder name safe ("Orc grunt 03"), without the

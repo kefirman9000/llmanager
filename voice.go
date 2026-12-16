@@ -72,6 +72,7 @@ type VoiceInfo struct {
 	CanStart    bool         `json:"canStart"`    // we can start it in the background
 	FolderVoice []string     `json:"folderVoice"` // voices saved in the folder (even when not running)
 	CanListen   bool         `json:"canListen"`   // Mynah 1.4+: speech to text
+	CanConvert  bool         `json:"canConvert"`  // Mynah 1.7.1+: the voice changer (re-voice a sound)
 	HasEngines  bool         `json:"hasEngines"`  // Mynah 1.5+: Chatterbox / Turbo / Qwen3-TTS
 	CanSwitch   bool         `json:"canSwitch"`   // Mynah 1.5.1+: this app can switch the engine while Mynah runs
 	Engine      string       `json:"engine"`      // the engine Mynah uses (or will use when it starts)
@@ -212,6 +213,7 @@ func (a *App) voiceInfo() VoiceInfo {
 		v.CanListen = err == nil
 		v.HasEngines = !versionLess(v.Version, "1.5.0")
 		v.CanSwitch = !versionLess(v.Version, "1.5.1")
+		v.CanConvert = !versionLess(v.Version, "1.7.1")
 		v.Engine = mynahSavedEngine(v.Dir)
 		_, err = os.Stat(filepath.Join(v.Dir, ".venv-qwen"))
 		v.QwenReady = err == nil
@@ -225,6 +227,9 @@ func (a *App) voiceInfo() VoiceInfo {
 	}
 	if v.Mynah != nil && v.Mynah.Engine != "" {
 		v.Engine = v.Mynah.Engine
+	}
+	if v.Mynah != nil {
+		v.CanConvert = v.Mynah.can("convert")
 	}
 	return v
 }

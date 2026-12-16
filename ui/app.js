@@ -1475,13 +1475,15 @@ function fetchPiece(it) {
   const toAudio = (blob) => { const url = URL.createObjectURL(blob), a = new Audio(); a.preload = "auto"; a.src = url; return { url, audio: a }; };
   const fail = async (r, m) => { if (!r.ok) { try { m = (await r.json()).error || m; } catch {} throw new Error(m); } return r.blob(); };
   const hdr = { "X-AICM-Token": TOKEN, "Content-Type": "application/json" };
+  // A voice effect is rendered ahead of time, so the line plays the instant the last one ends.
+  const done = (p) => (it.fx ? p.then((b) => b.arrayBuffer()).then((ab) => SFX.renderVoice(ab, it.fx)).then((data) => ({ data })) : p.then(toAudio));
   if (it.sfx) it.p = SFX.chatClip(it.sfx, it.sel, it.fx).then((data) => ({ data }));
   else if (it.sel.startsWith("win:"))
-    it.p = fetch("/api/voice/win-wav", { method: "POST", headers: hdr, body: JSON.stringify({ text: stripSoundTags(it.text), voice: it.sel.slice(4), speed: voice.speed }) })
-      .then((r) => fail(r, "Windows couldn't speak.")).then(toAudio);
+    it.p = done(fetch("/api/voice/win-wav", { method: "POST", headers: hdr, body: JSON.stringify({ text: stripSoundTags(it.text), voice: it.sel.slice(4), speed: voice.speed }) })
+      .then((r) => fail(r, "Windows couldn't speak.")));
   else
-    it.p = fetch("/api/voice/speak", { method: "POST", headers: hdr, body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
-      .then((r) => fail(r, "Mynah couldn't speak.")).then(toAudio);   // decoded ahead of time, so it starts the instant the last one ends
+    it.p = done(fetch("/api/voice/speak", { method: "POST", headers: hdr, body: JSON.stringify({ text: it.text, voice: it.sel.slice(6), style: it.style || voice.style, speed: voice.speed }) })
+      .then((r) => fail(r, "Mynah couldn't speak.")));
   it.p.catch(() => {});
 }
 // Split a piece into spoken text and sounds the Sound board plays: game sounds like
@@ -1612,15 +1614,19 @@ class Reader {
     let got;
     try { got = await it.p; }
     catch (e) { toast(e.message, true); this.stop(); return; }
-    if (this.stopped) { URL.revokeObjectURL(got.url); return; }
+    if (this.stopped) { if (got.url) URL.revokeObjectURL(got.url); return; }
+    if (got.data) {   // through a voice effect
+      highlightPiece(this.key, it.text);
+      this.audio = SFX.playData(got.data, () => next(pauseAfter(it, this.items[0])));
+      this.prefetch();
+      return;
+    }
     const url = got.url;
     this.audio = got.audio;
     let fin = false;
     const done = () => { if (fin) return; fin = true; URL.revokeObjectURL(url); next(pauseAfter(it, this.items[0])); };
     this.audio.onended = done; this.audio.onerror = done;
     this.prefetch();
-    if (it.fx) { try { await SFX.attachLive(this.audio, it.fx); } catch (e) { console.error(e); } }
-    if (this.stopped) { done(); return; }
     highlightPiece(this.key, it.text);
     this.audio.play().catch(done);
   }

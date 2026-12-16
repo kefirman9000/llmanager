@@ -616,3 +616,22 @@ main.chatmode { padding: 0; overflow: hidden; }
 .snd:hover { color: var(--accent); }
 .snd.busy { opacity: .5; }
 @media (max-width: 900px) { .sfx-body { flex-direction: column; overflow-y: auto; } .sfx-right { width: auto; overflow: visible; } .sfx-left { overflow: visible; } }
+.sfx-tabs button { padding: 6px 12px; font-size: 13px; }
+.sfx-tabs button .small { font-weight: 450; opacity: .8; }
+.sfx-tabs button.live::before { content: "● "; color: var(--ok); }
+.sfx-tabs button.on.live::before { color: #fff; }
+.sfx-jam { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 6px; }
+.sfx-jambtn { min-width: 92px; }
+.sfx-jamopts { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; flex: 1; }
+.sfx-jamopts .sfx-sl { width: 230px; margin: 0; }
+.sfx-now { flex-basis: 100%; font-size: 13px; min-height: 18px; }
+.sfx-presets { max-height: 210px; overflow-y: auto; margin-bottom: 8px; padding-right: 2px; }
+.sfx-pg { display: grid; grid-template-columns: 64px 1fr; gap: 6px; align-items: start; margin-top: 6px; }
+.sfx-pg > span { font-size: 11px; color: var(--faint); padding-top: 4px; }
+.sfx-sub { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin: 10px 0 2px; }
+.sfx-sl select { width: 100%; }
+.sfx-deckdot { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font-size: 10.5px; font-weight: 700; color: #fff; background: var(--accent); flex: none; }
+.sfx-deckdot.d1 { background: var(--accent-2); }
+.sfx.drop { outline: 3px dashed var(--accent); outline-offset: -6px; }
+.sfx-recstate { margin: 12px 0 4px; font-weight: 600; min-height: 22px; }
+.rec-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--bad); margin-right: 6px; animation: blink 1s infinite; }

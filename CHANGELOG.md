@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.10.0
+
+- **Sound board: two voices, auto-play and a real voice changer**
+  - **Voice A and Voice B**: two decks, each with its own voice, sliders and effect. Switch with the tabs at the top.
+  - **▶ Start / ■ Stop** on each deck: it keeps playing random sounds (all, one group, or just the last pad you clicked), with **random effects** if you like (from subtle to wild), with a gap you set. The next sounds are made while one plays, so there's no waiting. Both decks can play at the same time. **🎚 Keep this effect** puts the effect you're hearing on the deck's sliders. Space starts or stops the open deck; Esc stops everything.
+  - Every sound played lands in **Takes**, with **🎚 Use effect** and **💾 Save**.
+  - **A real voice changer**: Pitch now keeps the voice natural (no chipmunk), **Body** makes the speaker bigger or smaller on its own, and **Speed** changes the pace without changing the pitch.
+  - New effects: **Whisper**, **Growl** (an octave below, underneath), **Rasp**, **8-bit**, **Crowd** (up to 6 voices), **Distance**, **Breath in before**, places (**small room, bathroom, big hall, cave, cathedral, forest, metal tunnel**) and speakers (**phone call, radio, walkie-talkie, megaphone, helmet / mask, underwater, old record**).
+  - **35 presets** in groups: Fantasy (orc, goblin, troll, dwarf, elf, giant, dragon, witch, wizard, fairy), Horror (zombie, ghost, demon, vampire, possessed, whispering spirit, monster), Sci-fi (robot, cyborg, alien, computer AI, space marine), Real world (walkie-talkie, phone call, radio, megaphone, far away, underwater, cave, big hall, bathroom, army) and Fun (chipmunk, retro 8-bit, slow motion, tiny), plus **🎲 Random**.
+  - **🎙 Your recordings and files**: record yourself doing the grunt, laugh or yell, or drop in sound files, then play them through any effect. They're kept between sessions.
+  - **Re-voice with Mynah** (needs Mynah 1.7.1): Mynah's voice changer turns any take, whether synth, recording or file, into one of your cloned voices. This is the most realistic option.
+  - The built-in synth sounds more human: harder, brighter voices when it's intense, a natural pitch wander, and breath at the start and end of sounds.
+  - Sound packs can use a different random effect for each take.
+- Character voice effects in chat use the new voice changer too.
+
 ## 1.9.0
 
 - **🎭 Sound board** (the 🎭 button at the top of the Chat page): grunts, strains, jumps, hurt and death cries, yells, battle cries, screams, roars, growls, laughs, evil laughs, chuckles, giggles, groans, moans, sighs, gasps, panting, coughs, sneezes, sniffs, hmm, hmph, shush, sobs and whimpers. Click a pad or press its key; every press is a new take.

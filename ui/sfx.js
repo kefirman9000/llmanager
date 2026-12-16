@@ -75,13 +75,15 @@ const SFX = (() => {
     const x = clamp((t - t0) / (t1 - t0 || 1), 0, 1), A = VOW[a] || VOW.uh, B = VOW[b] || VOW.uh;
     return [A[0].map((f, i) => f + (B[0][i] - f) * x), A[1].map((g, i) => g + (B[1][i] - g) * x)];
   }
-  function rosen(p) { return p < 0.4 ? 0.5 * (1 - Math.cos((Math.PI * p) / 0.4)) : p < 0.56 ? Math.cos((Math.PI / 2) * ((p - 0.4) / 0.16)) : 0; }
-  function synth(segs, v, seed) {
+  // Glottal pulse. Louder (effort) = a sharper closing, so a brighter, harder voice.
+  function rosen(p, tp, tn) { return p < tp ? 0.5 * (1 - Math.cos((Math.PI * p) / tp)) : p < tp + tn ? Math.cos((Math.PI / 2) * ((p - tp) / tn)) : 0; }
+  function synth(segs, v, seed, effort = 0.6) {
     const r = rng(seed);
     const total = segs.reduce((s, g) => s + g.dur + (g.gap || 0), 0) + 0.12;
     const out = new Float32Array(Math.ceil(total * SR));
     const res = [0, 1, 2, 3].map(() => ({ y1: 0, y2: 0, a0: 0, b1: 0, b2: 0, g: 0 }));
-    let phase = 0, prevG = 0, per = 0, jit = 1, shim = 1, idx = 0;
+    let phase = 0, prevG = 0, per = 0, jit = 1, shim = 1, idx = 0, drift = 0;
+    const tp = 0.46 - 0.1 * effort, tn = 0.24 - 0.14 * effort;
     const filt = (x) => {
       let y = 0;
       for (const q of res) { const o = q.a0 * x + q.b1 * q.y1 + q.b2 * q.y2; q.y2 = q.y1; q.y1 = o; y += o * q.g; }
@@ -103,21 +105,23 @@ const SFX = (() => {
         let f0 = v.pitch * val(g.f0 ?? 1, t);
         if (g.vib) f0 *= Math.pow(2, (g.vib.depth / 12) * Math.sin(2 * Math.PI * g.vib.rate * ts));
         const rough = clamp(val(g.rough ?? 0, t) + v.rough, 0, 1);
-        f0 = clamp(f0 * jit, 30, 1400);
+        f0 = clamp(f0 * jit * (1 + drift), 30, 1400);
         phase += f0 / SR;
         if (phase >= 1) {
           phase -= 1; per++;
           jit = 1 + (r() - 0.5) * (0.02 + rough * 0.14);
+          drift = drift * 0.985 + (r() - 0.5) * 0.004;   // slow wander, like a real voice
           shim = 1 - r() * (0.08 + rough * 0.45);
           if (rough > 0.3 && per % 2) shim *= 1 - (rough - 0.3) * 1.1;   // period doubling: a growl
         }
-        const gl = rosen(phase), dg = ((gl - prevG) * SR) / f0 / 10;
+        const gl = rosen(phase, tp, tn), dg = ((gl - prevG) * SR) / f0 / 10;
         prevG = gl;
         const voiced = val(g.voiced ?? 1, t);
-        const noise = val(g.noise ?? 0.1, t) + v.breath * 0.35 * voiced;
-        const nz = r() * 2 - 1, mod = voiced > 0.3 ? 0.55 + 0.45 * gl : 1;
         let e = Math.min(1, ts / att) * Math.min(1, (g.dur - ts) / rel);
         e = e <= 0 ? 0 : e * e * (3 - 2 * e);
+        // breath at the start and end of a voiced sound (people don't switch on like a buzzer)
+        const noise = val(g.noise ?? 0.1, t) + v.breath * 0.35 * voiced + (voiced > 0.3 ? 0.35 * (1 - e) * (1 - e) : 0);
+        const nz = r() * 2 - 1, mod = voiced > 0.3 ? 0.55 + 0.45 * gl : 1;
         let amp = val(g.amp ?? 1, t) * e;
         if (g.trem) amp *= 1 - g.trem.depth * 0.5 * (1 + Math.sin(2 * Math.PI * g.trem.rate * ts));
         out[idx] = filt((voiced * dg * shim + noise * nz * 0.35 * mod) * amp);
@@ -233,40 +237,223 @@ const SFX = (() => {
     tiny: { label: "Tiny", pitch: 420, size: 1.45, rough: 0.1, breath: 0.15 },
   };
 
+
+  // ---------- DSP: a voice changer (pitch and body size apart, like a real voice changer) ----------
+  function fft(re, im, inv) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = ((inv ? 2 : -2) * Math.PI) / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;
+      for (let i = 0; i < n; i += len) {
+        let cr = 1, ci = 0;
+        for (let k = 0; k < h; k++) {
+          const a = i + k, b = a + h, tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+          re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+          const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+        }
+      }
+    }
+    if (inv) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+  }
+  // Phase vocoder: shifts the pitch (harmonics) and the body size (formants, from the
+  // spectral envelope) separately, changes speed without changing pitch, and can whisper
+  // (noise through the voice's own envelope) or growl (an octave below, underneath).
+  function voiceChange(x, o) {
+    const p = Math.pow(2, (o.pitch || 0) / 12), s = o.size || 1, speed = o.speed || 1, wh = clamp(o.whisper || 0, 0, 1), sub = clamp(o.growl || 0, 0, 1);
+    if (Math.abs(p - 1) < 0.002 && Math.abs(s - 1) < 0.005 && Math.abs(speed - 1) < 0.005 && wh < 0.01 && sub < 0.01) return x;
+    const N = 2048, H = 512, half = N / 2, Hs = Math.max(64, Math.round(H / speed)), L = 36;
+    const win = new Float64Array(N);
+    for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
+    const frames = Math.ceil(x.length / H) + 3, outLen = frames * Hs + N;
+    const out = new Float64Array(outLen), wsum = new Float64Array(outLen);
+    const lastPh = new Float64Array(half + 1), sumPh = new Float64Array(half + 1), sumSub = new Float64Array(half + 1);
+    const re = new Float64Array(N), im = new Float64Array(N), cre = new Float64Array(N), cim = new Float64Array(N);
+    const mag = new Float64Array(half + 1), frq = new Float64Array(half + 1), env = new Float64Array(half + 1);
+    const sM = new Float64Array(half + 1), sF = new Float64Array(half + 1), uM = new Float64Array(half + 1), uF = new Float64Array(half + 1);
+    const r = rng(4242), expct = (2 * Math.PI * H) / N, step = (2 * Math.PI * Hs) / N;
+    const envAt = (q) => { if (q >= half) return 0; const i = Math.floor(q), f = q - i; return env[i] * (1 - f) + env[Math.min(half, i + 1)] * f; };
+    for (let f = 0; f < frames; f++) {
+      const pos = f * H - half;
+      for (let i = 0; i < N; i++) { const k = pos + i; re[i] = (k >= 0 && k < x.length ? x[k] : 0) * win[i]; im[i] = 0; }
+      fft(re, im, false);
+      for (let k = 0; k <= half; k++) {
+        const m = Math.hypot(re[k], im[k]), ph = Math.atan2(im[k], re[k]);
+        let d = ph - lastPh[k] - k * expct; lastPh[k] = ph;
+        d -= 2 * Math.PI * Math.round(d / (2 * Math.PI));
+        mag[k] = m; frq[k] = k + d / expct;
+      }
+      // spectral envelope (cepstral smoothing): where the formants are
+      for (let i = 0; i < N; i++) { cre[i] = Math.log(mag[i <= half ? i : N - i] + 1e-7); cim[i] = 0; }
+      fft(cre, cim, false);
+      for (let i = L; i <= N - L; i++) { cre[i] = 0; cim[i] = 0; }
+      fft(cre, cim, true);
+      for (let k = 0; k <= half; k++) env[k] = Math.exp(cre[k]);
+      sM.fill(0); sF.fill(0); uM.fill(0); uF.fill(0);
+      for (let k = 0; k <= half; k++) {
+        const fine = mag[k] / (env[k] + 1e-9), j = Math.round(k * p);
+        if (j <= half) { sM[j] += fine; sF[j] = frq[k] * p; }
+        if (sub > 0.01) { const j2 = Math.round(k * p * 0.5); if (j2 <= half) { uM[j2] += fine; uF[j2] = frq[k] * p * 0.5; } }
+      }
+      for (let j = 0; j <= half; j++) {
+        const e = envAt(j / s);
+        sumPh[j] += sF[j] * step;
+        let a = sM[j] * e * (1 - wh * 0.9), R = a * Math.cos(sumPh[j]), I = a * Math.sin(sumPh[j]);
+        if (sub > 0.01) { sumSub[j] += uF[j] * step; const b = uM[j] * e * sub * 0.9; R += b * Math.cos(sumSub[j]); I += b * Math.sin(sumSub[j]); }
+        if (wh > 0.01) { const w = e * wh * 0.55, th = r() * 2 * Math.PI; R += w * Math.cos(th); I += w * Math.sin(th); }
+        re[j] = R; im[j] = I;
+      }
+      im[0] = 0; im[half] = 0;
+      for (let j = 1; j < half; j++) { re[N - j] = re[j]; im[N - j] = -im[j]; }
+      fft(re, im, true);
+      const o0 = f * Hs;
+      for (let i = 0; i < N; i++) { out[o0 + i] += re[i] * win[i]; wsum[o0 + i] += win[i] * win[i]; }
+    }
+    let wmax = 0;
+    for (let i = 0; i < outLen; i++) wmax = Math.max(wmax, wsum[i]);
+    const n = Math.round(x.length / speed), y = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const k = i + half; y[i] = k < outLen ? out[k] / Math.max(wsum[k], wmax * 0.1) : 0; }
+    return y;
+  }
+  // Rasp: a rattle of breath that follows the voice (old, sick, monster, witch).
+  function rasp(x, amt, seed) {
+    if (amt < 0.01) return x;
+    const r = rng(seed), y = new Float32Array(x.length);
+    const res = (f, bw) => { const rr = Math.exp((-Math.PI * bw) / SR); return { b1: 2 * rr * Math.cos((2 * Math.PI * f) / SR), b2: -rr * rr, a0: 1 - rr, y1: 0, y2: 0 }; };
+    const f1 = res(1700, 900), f2 = res(3600, 1800);
+    let env = 0, pk = 0;
+    for (let i = 0; i < x.length; i++) pk = Math.max(pk, Math.abs(x[i]));
+    for (let i = 0; i < x.length; i++) {
+      const a = Math.abs(x[i]); env += (a - env) * (a > env ? 0.02 : 0.0015);
+      const n = r() * 2 - 1;
+      let o1 = f1.a0 * n + f1.b1 * f1.y1 + f1.b2 * f1.y2; f1.y2 = f1.y1; f1.y1 = o1;
+      let o2 = f2.a0 * n + f2.b1 * f2.y1 + f2.b2 * f2.y2; f2.y2 = f2.y1; f2.y1 = o2;
+      const flutter = 0.55 + 0.45 * Math.sin((2 * Math.PI * 47 * i) / SR + Math.sin(i / 900) * 3);
+      y[i] = x[i] + amt * 3.2 * env * (o1 + o2) * flutter * (pk ? 1 / pk : 1);
+    }
+    return y;
+  }
+  function crush(x, amt) {
+    if (amt < 0.01) return x;
+    const bits = Math.round(16 - 12 * amt), q = Math.pow(2, bits - 1), hold = 1 + Math.floor(amt * 9), y = new Float32Array(x.length);
+    let v = 0;
+    for (let i = 0; i < x.length; i++) { if (i % hold === 0) v = Math.round(x[i] * q) / q; y[i] = v; }
+    return y;
+  }
+
   // ---------- effects ----------
-  const FX0 = { pitch: 0, gravel: 0, robot: 0, warble: 0, echo: 0, reverb: 0, tone: 0, radio: 0, reverse: false, volume: 1 };
+  const FX0 = { pitch: 0, size: 1, speed: 1, whisper: 0, growl: 0, rasp: 0, breath: false, gravel: 0, crush: 0, robot: 0, warble: 0, crowd: 0,
+    room: "room", reverb: 0, echo: 0, distance: 0, speaker: "none", tone: 0, reverse: false, volume: 1 };
+  const ROOMS = { room: ["Small room", 0.5, 0.5, [0.007, 0.013, 0.021]], bathroom: ["Bathroom", 0.9, 0.05, [0.004, 0.006, 0.009, 0.012, 0.015]],
+    hall: ["Big hall", 2.2, 0.3, [0.02, 0.035, 0.05]], cave: ["Cave", 3.4, 0.55, [0.03, 0.07, 0.11, 0.16]], cathedral: ["Cathedral", 5, 0.25, [0.04, 0.07, 0.1]],
+    forest: ["Forest / outside", 0.9, 0.8, [0.05, 0.12, 0.2]], tunnel: ["Metal tunnel", 1.7, 0.05, [0.003, 0.006, 0.009, 0.012, 0.018, 0.024]] };
+  const SPEAKERS = { none: "None", phone: "Phone call", radio: "Radio", walkie: "Walkie-talkie", megaphone: "Megaphone", helmet: "Helmet / mask", underwater: "Underwater", record: "Old record" };
+  // Presets, in groups. Missing values = the defaults (FX0).
   const PRESETS = {
-    none: ["None", {}], orc: ["Orc", { pitch: -4, gravel: 0.35, reverb: 0.15, tone: -0.2 }], goblin: ["Goblin", { pitch: 5, gravel: 0.2, tone: 0.25 }],
-    giant: ["Giant", { pitch: -9, reverb: 0.35, tone: -0.35 }], monster: ["Monster", { pitch: -6, gravel: 0.7, tone: -0.3, warble: 0.2 }],
-    demon: ["Demon", { pitch: -7, gravel: 0.55, reverb: 0.4, robot: 0.15 }], robot: ["Robot", { robot: 0.7, gravel: 0.1, tone: 0.15 }],
-    ghost: ["Ghost", { warble: 0.6, reverb: 0.7, echo: 0.3, tone: 0.1, pitch: -1 }], alien: ["Alien", { pitch: 3, robot: 0.4, warble: 0.5 }],
-    radio: ["Radio", { radio: 0.85, gravel: 0.2 }], cave: ["Cave", { reverb: 0.85, echo: 0.45 }], chipmunk: ["Chipmunk", { pitch: 9 }],
+    none: ["None", "", {}],
+    orc: ["Orc", "Fantasy", { pitch: -3, size: 0.85, gravel: 0.3, rasp: 0.3, growl: 0.15, reverb: 0.15 }],
+    goblin: ["Goblin", "Fantasy", { pitch: 4, size: 1.25, rasp: 0.35, gravel: 0.15 }],
+    troll: ["Troll", "Fantasy", { pitch: -6, size: 0.72, growl: 0.4, rasp: 0.4, reverb: 0.2 }],
+    dwarf: ["Dwarf", "Fantasy", { pitch: -2, size: 1.1, gravel: 0.25, rasp: 0.15 }],
+    elf: ["Elf", "Fantasy", { pitch: 2, size: 1.08, reverb: 0.3, room: "hall", warble: 0.1 }],
+    giant: ["Giant", "Fantasy", { pitch: -8, size: 0.65, speed: 0.9, reverb: 0.4, room: "cave" }],
+    dragon: ["Dragon", "Fantasy", { pitch: -9, size: 0.6, growl: 0.6, rasp: 0.5, gravel: 0.3, reverb: 0.35, room: "cave" }],
+    witch: ["Witch", "Fantasy", { pitch: 3, size: 1.05, rasp: 0.5, whisper: 0.2 }],
+    wizard: ["Wizard", "Fantasy", { pitch: -1, reverb: 0.45, room: "cathedral", echo: 0.15 }],
+    fairy: ["Fairy", "Fantasy", { pitch: 9, size: 1.4, warble: 0.3, reverb: 0.35, room: "hall" }],
+    zombie: ["Zombie", "Horror", { pitch: -3, size: 0.9, rasp: 0.6, growl: 0.3, speed: 0.85, gravel: 0.2 }],
+    ghost: ["Ghost", "Horror", { whisper: 0.5, warble: 0.6, reverb: 0.7, room: "cathedral", echo: 0.3 }],
+    demon: ["Demon", "Horror", { pitch: -7, size: 0.7, growl: 0.55, gravel: 0.5, reverb: 0.4, crowd: 0.2 }],
+    vampire: ["Vampire", "Horror", { pitch: -2, size: 0.95, whisper: 0.15, reverb: 0.35, room: "hall" }],
+    possessed: ["Possessed", "Horror", { crowd: 0.5, growl: 0.4, pitch: -4, reverb: 0.3, warble: 0.2 }],
+    spirit: ["Whispering spirit", "Horror", { whisper: 1, reverb: 0.6, room: "cathedral", echo: 0.3 }],
+    monster: ["Monster", "Horror", { pitch: -6, size: 0.75, growl: 0.5, gravel: 0.5, tone: -0.3 }],
+    robot: ["Robot", "Sci-fi", { robot: 0.7, gravel: 0.1, tone: 0.15 }],
+    cyborg: ["Cyborg", "Sci-fi", { robot: 0.35, speaker: "helmet", gravel: 0.15 }],
+    alien: ["Alien", "Sci-fi", { pitch: 3, size: 1.3, robot: 0.3, warble: 0.5 }],
+    ai: ["Computer AI", "Sci-fi", { robot: 0.2, crush: 0.15, echo: 0.15, tone: 0.1 }],
+    marine: ["Space marine", "Sci-fi", { speaker: "helmet", gravel: 0.2, pitch: -1 }],
+    walkie: ["Walkie-talkie", "Real world", { speaker: "walkie" }], phone: ["Phone call", "Real world", { speaker: "phone" }],
+    radio: ["Radio", "Real world", { speaker: "radio" }], megaphone: ["Megaphone", "Real world", { speaker: "megaphone" }],
+    far: ["Far away", "Real world", { distance: 0.7, room: "forest", reverb: 0.3 }], underwater: ["Underwater", "Real world", { speaker: "underwater" }],
+    cave: ["Cave", "Real world", { room: "cave", reverb: 0.8, echo: 0.4 }], hall: ["Big hall", "Real world", { room: "hall", reverb: 0.6 }],
+    bathroom: ["Bathroom", "Real world", { room: "bathroom", reverb: 0.5 }], army: ["Army (crowd)", "Real world", { crowd: 1, reverb: 0.25, room: "hall" }],
+    chipmunk: ["Chipmunk", "Fun", { pitch: 9, size: 1.4, speed: 1.15 }], retro: ["Retro 8-bit", "Fun", { crush: 0.75 }],
+    slowmo: ["Slow motion", "Fun", { speed: 0.55, pitch: -7 }], tiny: ["Tiny", "Fun", { pitch: 12, size: 1.6 }],
   };
-  const SLIDERS = [
-    ["pitch", "Pitch", -12, 12, 0.5, (v) => (v > 0 ? "+" : "") + v + " st"], ["gravel", "Gravel", 0, 1, 0.05], ["robot", "Robot", 0, 1, 0.05],
-    ["warble", "Warble", 0, 1, 0.05], ["echo", "Echo", 0, 1, 0.05], ["reverb", "Reverb", 0, 1, 0.05],
-    ["tone", "Tone", -1, 1, 0.05, (v) => (v < -0.02 ? "darker" : v > 0.02 ? "thinner" : "normal")], ["radio", "Radio", 0, 1, 0.05], ["volume", "Volume", 0, 1.5, 0.05, (v) => Math.round(v * 100) + "%"],
-  ];
+  const pc = (v) => Math.round(v * 100) + "%";
+  const SL = {
+    Voice: [["pitch", "Pitch", -12, 12, 0.5, (v) => { v = Math.round(v * 2) / 2; return (v > 0 ? "+" : "") + v + " st"; }], ["size", "Body", 0.6, 1.6, 0.01, (v) => (v < 0.9 ? "bigger" : v > 1.12 ? "smaller" : "same")],
+      ["speed", "Speed", 0.5, 1.6, 0.01, (v) => v.toFixed(2) + "×"], ["whisper", "Whisper", 0, 1, 0.05, pc], ["growl", "Growl", 0, 1, 0.05, pc], ["rasp", "Rasp", 0, 1, 0.05, pc]],
+    Texture: [["gravel", "Gravel", 0, 1, 0.05, pc], ["crush", "8-bit", 0, 1, 0.05, pc], ["robot", "Robot", 0, 1, 0.05, pc], ["warble", "Warble", 0, 1, 0.05, pc],
+      ["crowd", "Crowd", 0, 1, 0.05, (v) => (v < 0.05 ? "just one" : 1 + Math.round(v * 5) + " voices")]],
+    Space: [["reverb", "Room", 0, 1, 0.05, pc], ["echo", "Echo", 0, 1, 0.05, pc], ["distance", "Distance", 0, 1, 0.05, (v) => (v < 0.05 ? "close" : pc(v))]],
+    Mix: [["tone", "Tone", -1, 1, 0.05, (v) => (v < -0.02 ? "darker" : v > 0.02 ? "brighter" : "normal")], ["volume", "Volume", 0, 1.5, 0.05, pc]],
+  };
+  const ALLSL = Object.values(SL).flat();
+  function fixFx(f) {
+    f = { ...FX0, ...(f || {}) };
+    if (f.radio > 0.3 && f.speaker === "none") f.speaker = "radio";   // effects saved by 1.9.0
+    delete f.radio;
+    if (!ROOMS[f.room]) f.room = "room";
+    if (!SPEAKERS[f.speaker]) f.speaker = "none";
+    return f;
+  }
+  // A random effect. wild: 0 = small changes around the deck's own effect, 1 = anything goes.
+  function randomFx(base, wild, r = Math.random) {
+    const f = fixFx(base);
+    if (wild > 0.5 && r() < 0.5) {
+      const keys = Object.keys(PRESETS).filter((k) => k !== "none");
+      Object.assign(f, FX0, PRESETS[keys[Math.floor(r() * keys.length)]][2]);
+      f.preset = "";
+    }
+    const j = (k, a, b, amt) => (f[k] = clamp(f[k] + (r() * 2 - 1) * amt * (b - a), a, b));
+    const amt = 0.08 + wild * 0.35;
+    for (const [k, , a, b] of ALLSL) if (k !== "volume") j(k, a, b, k === "pitch" || k === "size" || k === "speed" ? amt : amt * (f[k] > 0.02 || r() < wild * 0.3 ? 1 : 0));
+    if (r() < wild * 0.25) f.speaker = pick(r, Object.keys(SPEAKERS));
+    if (r() < wild * 0.35) f.room = pick(r, Object.keys(ROOMS));
+    f.breath = r() < 0.3 ? !f.breath : f.breath;
+    return f;
+  }
   function driveCurve(k) {
     const n = 1024, c = new Float32Array(n), a = 1 + k * 30;
     for (let i = 0; i < n; i++) { const x = (i / (n - 1)) * 2 - 1; c[i] = Math.tanh(a * x) / Math.tanh(a); }
     return c;
   }
-  function impulse(c, secs) {
-    const len = Math.floor(c.sampleRate * secs), b = c.createBuffer(2, len, c.sampleRate), r = rng(7);
-    for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (r() * 2 - 1) * Math.pow(1 - i / len, 3); }
+  const impCache = {};
+  function impulse(c, room) {
+    const key = room + c.sampleRate;
+    const [, secs, damp, early] = ROOMS[room] || ROOMS.room;
+    if (impCache[key] && impCache[key].sampleRate === c.sampleRate) { const b = c.createBuffer(2, impCache[key].length, c.sampleRate); for (let ch = 0; ch < 2; ch++) b.copyToChannel(impCache[key].data[ch], ch); return b; }
+    const len = Math.floor(c.sampleRate * secs), b = c.createBuffer(2, len, c.sampleRate), r = rng(7), data = [];
+    for (let ch = 0; ch < 2; ch++) {
+      const d = b.getChannelData(ch);
+      let y = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / len, k = 1 - damp * t * 0.95;   // the tail gets darker as it dies away
+        y += (r() * 2 - 1 - y) * clamp(k, 0.02, 1);
+        d[i] = y * Math.pow(10, (-3 * t)) ;
+      }
+      early.forEach((tm, n) => { const i = Math.floor(tm * c.sampleRate * (1 + ch * 0.07)); if (i < len) d[i] += (0.8 - n * 0.1) * (n % 2 ? -1 : 1); });
+      data.push(d.slice());
+    }
+    impCache[key] = { sampleRate: c.sampleRate, length: len, data };
     return b;
   }
-  function tailOf(f) { return Math.min(5, 0.08 + (f.echo > 0.01 ? 1.4 + f.echo * 1.6 : 0) + (f.reverb > 0.01 ? 0.6 + f.reverb * 2.6 : 0)); }
-  const fxOn = (f) => Object.keys(FX0).some((k) => k !== "reverse" && k !== "volume" && k !== "pitch" && Math.abs(+f[k] || 0) > 0.01);
-  // The effect graph, for a recording (OfflineAudioContext) or live playback.
+  function tailOf(f) { return Math.min(6, 0.1 + (f.echo > 0.01 ? 1.4 + f.echo * 1.6 : 0) + (f.reverb > 0.01 || f.distance > 0.01 ? ROOMS[f.room][1] : 0)); }
+  // Effects after the voice changer, as an audio graph (rendered offline).
   function chain(c, input, f) {
     const starts = [];
     let node = input;
     const link = (n) => { node.connect(n); node = n; return n; };
+    const bq = (type, freq, q, gain) => { const b = c.createBiquadFilter(); b.type = type; b.frequency.value = freq; if (q) b.Q.value = q; if (gain) b.gain.value = gain; return b; };
+    const shaper = (k) => { const w = c.createWaveShaper(); w.curve = driveCurve(k); w.oversample = "4x"; return w; };
     if (f.gravel > 0.01) {
-      const pre = c.createGain(); pre.gain.value = 1 + f.gravel * 4; link(pre);
-      const ws = c.createWaveShaper(); ws.curve = driveCurve(f.gravel); ws.oversample = "4x"; link(ws);
+      const pre = c.createGain(); pre.gain.value = 1 + f.gravel * 4; link(pre); link(shaper(f.gravel));
       const post = c.createGain(); post.gain.value = 1 / (1 + f.gravel * 2); link(post);
     }
     if (f.robot > 0.01) {
@@ -277,29 +464,40 @@ const SFX = (() => {
       node.connect(dry); node.connect(ring); ring.connect(comb); comb.connect(fb); fb.connect(comb); comb.connect(wet); ring.connect(wet);
       dry.connect(mix); wet.connect(mix); node = mix;
     }
-    if (f.warble > 0.01) {
+    if (f.warble > 0.01 || f.speaker === "underwater") {
+      const w = Math.max(f.warble, f.speaker === "underwater" ? 0.7 : 0);
       const d = c.createDelay(0.05), lfo = c.createOscillator(), lg = c.createGain();
-      d.delayTime.value = 0.012; lfo.frequency.value = 4 + f.warble * 3; lg.gain.value = 0.0015 + f.warble * 0.005;
+      d.delayTime.value = 0.012; lfo.frequency.value = 4 + w * 3; lg.gain.value = 0.0015 + w * 0.005;
       lfo.connect(lg); lg.connect(d.delayTime); starts.push(lfo); link(d);
     }
-    if (f.tone < -0.02) { const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 12000 * Math.pow(500 / 12000, -f.tone); link(lp); }
-    else if (f.tone > 0.02) { const hp = c.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 40 * Math.pow(1500 / 40, f.tone); link(hp); }
-    if (f.radio > 0.01) {
-      const hp = c.createBiquadFilter(), lp = c.createBiquadFilter(), ws = c.createWaveShaper(), g = c.createGain();
-      hp.type = "highpass"; hp.frequency.value = 250 + 650 * f.radio; lp.type = "lowpass"; lp.frequency.value = 4200 - 1400 * f.radio;
-      ws.curve = driveCurve(0.15 + f.radio * 0.25); g.gain.value = 1 + f.radio;
-      link(hp); link(lp); link(g); link(ws);
+    switch (f.speaker) {
+      case "phone": link(bq("highpass", 400, 0.7)); link(bq("lowpass", 3200, 0.7)); link(shaper(0.25)); break;
+      case "radio": link(bq("highpass", 320, 0.9)); link(bq("lowpass", 3800, 0.9)); link(bq("peaking", 1500, 1, 4)); link(shaper(0.4)); break;
+      case "walkie": link(bq("highpass", 550, 1.2)); link(bq("lowpass", 2700, 1.2)); link(bq("peaking", 1800, 1.4, 8)); link(shaper(0.75)); break;
+      case "megaphone": link(bq("highpass", 650, 1)); link(bq("lowpass", 4200, 1)); link(bq("peaking", 1800, 1.2, 10)); link(shaper(0.85)); break;
+      case "helmet": {
+        const d = c.createDelay(0.02), fb = c.createGain(), mix = c.createGain();
+        d.delayTime.value = 0.0013; fb.gain.value = 0.55; node.connect(mix); node.connect(d); d.connect(fb); fb.connect(d); d.connect(mix); node = mix;
+        link(bq("peaking", 900, 1.5, 7)); link(bq("lowpass", 3200, 0.8)); break;
+      }
+      case "underwater": link(bq("lowpass", 520, 3)); link(bq("peaking", 300, 1, 6)); break;
+      case "record": link(bq("highpass", 260, 0.8)); link(bq("lowpass", 3000, 0.8)); link(bq("peaking", 1200, 0.8, 3)); link(shaper(0.2)); break;
     }
+    if (f.tone < -0.02) link(bq("lowpass", 12000 * Math.pow(500 / 12000, -f.tone), 0.7));
+    else if (f.tone > 0.02) { link(bq("highpass", 40 * Math.pow(600 / 40, f.tone), 0.7)); link(bq("highshelf", 3500, 0, 6 * f.tone)); }
+    if (f.distance > 0.01) link(bq("lowpass", 1400 + 15000 * Math.pow(1 - f.distance, 2), 0.7));
     const out = c.createGain(), dry = c.createGain();
-    out.gain.value = f.volume; node.connect(dry); dry.connect(out);
+    node.connect(dry); dry.connect(out);
+    dry.gain.value = 1 - f.distance * 0.7;
     if (f.echo > 0.01) {
-      const d = c.createDelay(2), fb = c.createGain(), wet = c.createGain(), lp = c.createBiquadFilter();
-      d.delayTime.value = 0.18 + f.echo * 0.25; fb.gain.value = 0.25 + f.echo * 0.4; wet.gain.value = 0.3 + f.echo * 0.4; lp.type = "lowpass"; lp.frequency.value = 3500;
+      const d = c.createDelay(2), fb = c.createGain(), wet = c.createGain(), lp = bq("lowpass", 3500);
+      d.delayTime.value = 0.18 + f.echo * 0.25; fb.gain.value = 0.25 + f.echo * 0.4; wet.gain.value = 0.3 + f.echo * 0.4;
       node.connect(d); d.connect(lp); lp.connect(fb); fb.connect(d); lp.connect(wet); wet.connect(out);
     }
-    if (f.reverb > 0.01) {
+    const rv = clamp(f.reverb + f.distance * 0.6, 0, 1);
+    if (rv > 0.01) {
       const cv = c.createConvolver(), wet = c.createGain();
-      cv.buffer = impulse(c, 0.6 + f.reverb * 2.6); wet.gain.value = f.reverb * 0.9; dry.gain.value = 1 - f.reverb * 0.45;
+      cv.buffer = impulse(c, f.room); wet.gain.value = rv * 0.8; dry.gain.value *= 1 - rv * 0.4;
       node.connect(cv); cv.connect(wet); wet.connect(out);
     }
     return { out, starts };
@@ -323,37 +521,39 @@ const SFX = (() => {
     for (let i = 0; i < f; i++) { if (!keepStart) out[i] *= i / f; out[out.length - 1 - i] *= i / f; }
     return out;
   }
-  // Apply the effects to a sound (Float32Array at 44.1 kHz); extraSemis = random variation.
-  async function applyFx(data, fx, extraSemis = 0) {
-    const f = { ...FX0, ...(fx || {}) };
-    let src = data;
-    if (f.reverse) src = data.slice().reverse();
-    const rate = Math.pow(2, ((+f.pitch || 0) + extraSemis) / 12);
-    const len = Math.ceil((src.length / rate / SR + tailOf(f)) * SR);
+  // Every effect on a sound (Float32Array, 44.1 kHz). extraSemis: the take's random variation.
+  async function applyFx(data, fx, extraSemis = 0, seed = 1) {
+    const f = fixFx(fx);
+    let x = f.reverse ? data.slice().reverse() : data;
+    x = voiceChange(x, { pitch: f.pitch + extraSemis, size: f.size, speed: f.speed, whisper: f.whisper, growl: f.growl });
+    x = rasp(x, f.rasp, seed);
+    if (f.breath) {
+      const inh = normalize(synth([S(0.38, { vowel: [[0, "a"], [1, "uh"]], voiced: 0, noise: 1, amp: [[0, 0.3], [1, 0.8]], att: 0.2, rel: 0.04 })], { pitch: 150, size: f.size, rough: 0, breath: 0 }, seed), 0.22);
+      let pk = 0; for (let i = 0; i < x.length; i++) pk = Math.max(pk, Math.abs(x[i]));
+      const y = new Float32Array(inh.length + Math.round(SR * 0.05) + x.length);
+      for (let i = 0; i < inh.length; i++) y[i] = inh[i] * (pk || 1);
+      y.set(x, inh.length + Math.round(SR * 0.05)); x = y;
+    }
+    const crowdN = f.crowd > 0.04 ? Math.round(f.crowd * 5) : 0;
+    const len = Math.ceil((x.length / SR + tailOf(f) + (crowdN ? 0.08 : 0)) * SR);
     const oc = new OfflineAudioContext(1, len, SR);
-    const b = oc.createBuffer(1, src.length, SR); b.copyToChannel(src, 0);
-    const s = oc.createBufferSource(); s.buffer = b; s.playbackRate.value = rate;
-    const ch = chain(oc, s, f);
-    ch.out.connect(oc.destination); ch.starts.forEach((o) => o.start(0)); s.start(0);
+    const b = oc.createBuffer(1, x.length, SR); b.copyToChannel(x, 0);
+    const mix = oc.createGain();
+    const srcs = [];
+    const add = (rate, at, gain) => { const s = oc.createBufferSource(), g = oc.createGain(); s.buffer = b; s.playbackRate.value = rate; g.gain.value = gain; s.connect(g); g.connect(mix); srcs.push([s, at]); };
+    add(1, 0, 1);
+    const r = rng(seed + 9);
+    for (let k = 0; k < crowdN; k++) add(Math.pow(2, ((r() * 2 - 1) * (0.2 + 0.3 * r())) / 12), 0.012 + r() * 0.05, 0.75);   // other voices, a little off
+    const ch = chain(oc, mix, f);
+    ch.out.connect(oc.destination); ch.starts.forEach((o) => o.start(0)); srcs.forEach(([s, at]) => s.start(at));
     const res = await oc.startRendering();
-    const out = trim(res.getChannelData(0).slice(), true);
-    return normalize(out, 0.9 * Math.min(1, f.volume));
+    let out = crush(res.getChannelData(0).slice(), f.crush);
+    out = trim(out, true);
+    return normalize(out, 0.9 * Math.min(1, f.volume) * (1 - f.distance * 0.55));
   }
-  // Put the effects on a voice that's playing in chat (an <audio>). Resolves when attached.
-  async function attachLive(a, fx) {
-    const f = { ...FX0, ...(fx || {}) };
-    if (Math.abs(f.pitch) > 0.01) { a.preservesPitch = false; a.playbackRate = (a.playbackRate || 1) * Math.pow(2, f.pitch / 12); }
-    if (!fxOn(f) && Math.abs(f.volume - 1) < 0.02) return;
-    const c = audioCtx();
-    if (c.state !== "running") { try { await Promise.race([c.resume(), new Promise((r) => setTimeout(r, 400))]); } catch {} }
-    if (c.state !== "running") return;   // can't route sound through effects yet: play it plain
-    const src = c.createMediaElementSource(a), ch = chain(c, src, f);
-    ch.out.connect(c.destination); ch.starts.forEach((o) => o.start());
-    const stop = () => setTimeout(() => { ch.starts.forEach((o) => { try { o.stop(); } catch {} }); try { ch.out.disconnect(); } catch {} }, tailOf(f) * 1000);
-    a.addEventListener("ended", stop, { once: true }); a.addEventListener("pause", stop, { once: true });
-  }
+  const fxActive = (f) => { f = fixFx(f); return Object.keys(FX0).some((k) => (typeof FX0[k] === "number" ? Math.abs(f[k] - FX0[k]) > 0.01 : f[k] !== FX0[k] && !(k === "room" && f.reverb < 0.01 && f.distance < 0.01))); };
 
-  // ---------- sounds from speaking voices ----------
+  // ---------- sounds from speaking voices, recordings, and Mynah's voice changer ----------
   async function decodeMono(ab) {
     const b = await new OfflineAudioContext(1, 1, SR).decodeAudioData(ab);
     const d = b.getChannelData(0).slice();
@@ -365,15 +565,17 @@ const SFX = (() => {
     if (TURBO[id] && turboOn()) return "[" + TURBO[id] + "]";
     return pick(r, SAY[id] || ["Hm."]);
   }
+  const hdr = () => ({ "X-AICM-Token": TOKEN, "Content-Type": "application/json" });
+  async function errOf(resp, m) { try { m = (await resp.json()).error || m; } catch {} return new Error(m); }
   async function speakWith(sel, text, style) {
     let resp;
     if (sel.startsWith("mynah:")) {
       if (!(await voiceReady(sel))) throw new Error("Mynah's voice isn't ready");
-      resp = await fetch("/api/voice/speak", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify({ text, voice: sel.slice(6), style, speed: 1 }) });
+      resp = await fetch("/api/voice/speak", { method: "POST", headers: hdr(), body: JSON.stringify({ text, voice: sel.slice(6), style, speed: 1 }) });
     } else if (sel.startsWith("win:")) {
-      resp = await fetch("/api/voice/win-wav", { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify({ text, voice: sel.slice(4), speed: 1 }) });
+      resp = await fetch("/api/voice/win-wav", { method: "POST", headers: hdr(), body: JSON.stringify({ text, voice: sel.slice(4), speed: 1 }) });
     } else throw new Error("Pick a voice");
-    if (!resp.ok) { let m = "The voice couldn't make that sound."; try { m = (await resp.json()).error || m; } catch {} throw new Error(m); }
+    if (!resp.ok) throw await errOf(resp, "The voice couldn't make that sound.");
     return trim(await decodeMono(await resp.arrayBuffer()));
   }
   const ttsCache = new Map();   // key -> up to 4 takes, reused so pads answer instantly
@@ -388,13 +590,54 @@ const SFX = (() => {
     ttsCache.set(key, have);
     return d;
   }
+  const canRevoice = () => !!(voice.info && voice.info.canConvert);
+  const revoiceCache = new WeakMap();
+  // Mynah's voice changer: the same sound (its timing and feeling) in a cloned voice.
+  async function revoice(d, name, cache) {
+    if (cache) { const m = revoiceCache.get(d); if (m && m[name]) return m[name]; }
+    if (!(await voiceReady("mynah:" + name))) throw new Error("Mynah's voice isn't ready");
+    const p = (async () => {
+      const resp = await fetch("/api/voice/convert?voice=" + encodeURIComponent(name), { method: "POST", headers: { "X-AICM-Token": TOKEN, "Content-Type": "audio/wav" }, body: wav(d) });
+      if (!resp.ok) throw await errOf(resp, "Mynah couldn't change the voice.");
+      return normalize(trim(await decodeMono(await resp.arrayBuffer())), 0.9);
+    })();
+    if (cache) { const m = revoiceCache.get(d) || {}; m[name] = p; revoiceCache.set(d, m); p.catch(() => delete m[name]); }
+    return p;
+  }
+  // Your own recordings and sound files, kept in the browser's storage for this app.
+  const clips = [];
+  let db = null;
+  function openDb() {
+    if (db) return db;
+    db = new Promise((res, rej) => { const q = indexedDB.open("aicm-sfx", 1); q.onupgradeneeded = () => q.result.createObjectStore("clips", { keyPath: "id" }); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    return db;
+  }
+  async function dbDo(mode, fn) { const d = await openDb(); return new Promise((res, rej) => { const t = d.transaction("clips", mode), s = t.objectStore("clips"); const q = fn(s); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }); }
+  async function loadClips() {
+    try { const all = (await dbDo("readonly", (s) => s.getAll())) || []; clips.splice(0, clips.length, ...all.sort((a, b) => a.at - b.at)); } catch (e) { console.error(e); }
+  }
+  async function addClip(name, data) {
+    const c = { id: "c" + Date.now() + Math.floor(Math.random() * 1e4), name: String(name).slice(0, 40), data: trim(normalize(data, 0.9)), at: Date.now() };
+    clips.push(c);
+    try { await dbDo("readwrite", (s) => s.put(c)); } catch (e) { console.error(e); }
+    return c;
+  }
+  async function removeClip(id) { const i = clips.findIndex((c) => c.id === id); if (i >= 0) clips.splice(i, 1); try { await dbDo("readwrite", (s) => s.delete(id)); } catch {} }
 
-  // ---------- saved state ----------
-  const st = Object.assign({
-    src: "synth", voice: "man", synth: { ...VOICES.man }, intensity: 0.6, length: 1, variation: 0.35,
-    fx: { ...FX0 }, preset: "none", pack: "My game", chatSrc: "voice",
-  }, (() => { try { return JSON.parse(localStorage.getItem("sfxState") || "{}"); } catch { return {}; } })());
-  st.fx = { ...FX0, ...st.fx };
+  // ---------- two decks (A and B), each with its own voice and effect ----------
+  const DECK0 = () => ({ src: "synth", voice: "man", synth: { ...VOICES.man }, intensity: 0.6, length: 1, variation: 0.35, fx: { ...FX0 }, preset: "none", revoice: "",
+    jam: { group: "all", wild: 0.4, gap: 0.6, randomFx: true } });
+  const saved = (() => { try { return JSON.parse(localStorage.getItem("sfxState") || "{}"); } catch { return {}; } })();
+  const st = { cur: 0, pack: saved.pack || "My game", chatSrc: saved.chatSrc || "voice", decks: [] };
+  if (Array.isArray(saved.decks) && saved.decks.length === 2) st.decks = saved.decks.map((d) => ({ ...DECK0(), ...d, jam: { ...DECK0().jam, ...(d.jam || {}) } }));
+  else {   // 1.9.0 kept one set of settings
+    const a = { ...DECK0() };
+    for (const k of ["src", "voice", "synth", "intensity", "length", "variation", "fx", "preset"]) if (saved[k] !== undefined) a[k] = saved[k];
+    st.decks = [a, { ...DECK0(), voice: "brute", synth: { ...VOICES.brute }, fx: fixFx(PRESETS.orc[2]), preset: "orc" }];
+  }
+  st.decks.forEach((d) => (d.fx = fixFx(d.fx)));
+  st.cur = saved.cur === 1 ? 1 : 0;
+  const D = () => st.decks[st.cur];
   const save = () => { try { localStorage.setItem("sfxState", JSON.stringify(st)); } catch {} };
   let custom = (() => { try { return JSON.parse(localStorage.getItem("sfxCustom") || "{}"); } catch { return {}; } })();
   const saveCustom = () => { try { localStorage.setItem("sfxCustom", JSON.stringify(custom)); } catch {} };
@@ -402,19 +645,22 @@ const SFX = (() => {
   const saveVoiceFx = () => { try { localStorage.setItem("voiceFx", JSON.stringify(voiceFx)); } catch {} };
   const takes = [];   // this session's takes, newest first
 
-  // One take of a sound, with the board's voice, sliders and effects.
+  // One take of a sound. o: deck (default the open one), fx, src, text, force, clip…
   async function makeTake(id, o = {}) {
+    const d = o.deck || D();
     const seed = (Math.random() * 1e9) | 0, r = rng(seed);
-    const src = o.src || st.src, fx = o.fx || st.fx, vr = o.variation ?? st.variation;
-    const I = clamp((o.intensity ?? st.intensity) + (r() - 0.5) * vr * 0.3, 0, 1), L = o.length ?? st.length;
+    const src = o.src || d.src, fx = o.fx || d.fx, vr = o.variation ?? d.variation;
+    const I = clamp((o.intensity ?? d.intensity) + (r() - 0.5) * vr * 0.3, 0, 1), L = o.length ?? d.length;
     let raw;
-    if (src === "synth") {
-      const v = { ...(o.synth || st.synth) };
+    if (o.clip) raw = o.clip.data;
+    else if (src === "synth") {
+      const v = { ...(o.synth || d.synth) };
       v.pitch *= 1 + (r() - 0.5) * vr * 0.12;
-      raw = synth((RECIPES[id] || RECIPES.grunt)(I, L, r), v, seed);
+      raw = synth((RECIPES[id] || RECIPES.grunt)(I, L, r), v, seed, I);
     } else raw = await ttsTake(src, id, o.text, I, o.force, r);
-    const semis = (r() * 2 - 1) * vr * 2;
-    return applyFx(raw, fx, semis);
+    const rv = o.revoice !== undefined ? o.revoice : d.revoice;
+    if (rv && canRevoice()) raw = await revoice(raw, rv, src !== "synth" || !!o.clip);
+    return applyFx(raw, fx, (r() * 2 - 1) * vr * 2, seed);
   }
 
   // ---------- playing and saving ----------
@@ -443,10 +689,17 @@ const SFX = (() => {
     return j;
   }
   const slug = (s) => String(s || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "sound";
-  function fxName() { return st.preset && st.preset !== "custom" ? (PRESETS[st.preset] ? PRESETS[st.preset][0] : st.preset) : ""; }
-  function srcName(src) {
-    src = src || st.src;
-    if (src === "synth") return (VOICES[st.voice] || {}).label || "Synth";
+  function fxLabel(d, fx) {
+    if (fx && fx.preset === "") return "random effect";
+    const p = (fx && fx.preset) || d.preset;
+    if (!p || p === "custom") return fxActive(fx || d.fx) ? "custom effect" : "";
+    if (p.startsWith("custom:")) return p.slice(7);
+    return PRESETS[p] ? (p === "none" ? "" : PRESETS[p][0]) : p;
+  }
+  function srcName(d, src) {
+    src = src || d.src;
+    if (src === "synth") return (VOICES[d.voice] || {}).label || "Synth";
+    if (src === "rec") return "Recording";
     return src.replace(/^\w+:/, "").replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, "");
   }
 
@@ -457,32 +710,108 @@ const SFX = (() => {
   function fxForItem(it) {
     let id = it.who !== undefined ? idForName(it.who) : undefined;
     if (id === undefined && chat.cur) {
-      const cast = castOf();
-      id = cast.find((x) => voiceForChar(x) === it.sel);
+      id = castOf().find((x) => voiceForChar(x) === it.sel);
       if (id === undefined && it.sel === currentVoice()) id = chat.cur.character || "";
     }
     const ch = id ? charById(id) : null;
     const f = (ch && parseFx(ch.fx)) || voiceFx[it.sel] || null;
-    return f && f.preset !== "none" ? f : null;
+    return f && f.preset !== "none" && fxActive(f) ? f : null;
   }
+  // A chat line (WAV from Mynah or Windows) through a character's effect.
+  async function renderVoice(ab, fx) { return applyFx(trim(await decodeMono(ab)), fx, 0, 1); }
   function synthFor(sel) {
-    // A synth voice that roughly matches a speaking voice.
     const n = String(sel || "").toLowerCase();
     if (/zira|hazel|susan|jenny|aria|eva|linda|heera|helena|hortense|elsa|sabina|haruka|huihui|female|woman|girl|her\b/.test(n)) return VOICES.woman;
     if (/kid|child|boy/.test(n)) return VOICES.kid;
-    return st.src === "synth" && !sel ? st.synth : VOICES.man;
+    return VOICES.man;
   }
   // A sound tag in a chat reply ("grunt", "evil laugh"…), ready to play.
   async function chatClip(tag, sel, fx) {
     const id = TAGS[String(tag).toLowerCase()] || "grunt";
     const useVoice = st.chatSrc === "voice" && sel && sel.startsWith("mynah:") && voice.info && voice.info.running;
-    const o = { fx: fx || {}, intensity: 0.65, length: 1, variation: 0.3 };
+    const o = { fx: fx || {}, intensity: 0.65, length: 1, variation: 0.3, revoice: "", deck: DECK0() };
     if (useVoice) { try { return await makeTake(id, { ...o, src: sel }); } catch {} }
     return makeTake(id, { ...o, src: "synth", synth: synthFor(sel) });
   }
 
+  // ---------- auto-play: random sounds with random effects, made ahead while one plays ----------
+  const jams = [0, 1].map(() => ({ on: false, queue: [], filling: false, waiting: false, now: null, player: null, timer: 0 }));
+  function jamPool(d) {
+    if (d.src === "rec") return clips.map((c) => ({ id: "rec", clip: c }));
+    const g = d.jam.group;
+    const list = g === "all" ? SOUNDS : g === "last" ? SOUNDS.filter((s) => s.id === (d.last || "grunt")) : SOUNDS.filter((s) => s.group === g);
+    return (list.length ? list : SOUNDS).map((s) => ({ id: s.id }));
+  }
+  async function jamMake(k) {
+    const d = st.decks[k], pool = jamPool(d);
+    if (!pool.length) throw new Error("Record or add a sound first");
+    const p = pool[Math.floor(Math.random() * pool.length)];
+    const fx = d.jam.randomFx ? randomFx(d.fx, d.jam.wild) : d.fx;
+    const data = await makeTake(p.id, { deck: d, fx, clip: p.clip, force: d.src !== "synth" && Math.random() < 0.5 });
+    const s = p.clip ? { label: p.clip.name, emoji: "🎙" } : byId[p.id];
+    return { id: p.clip ? "rec" : p.id, label: s.label, emoji: s.emoji, data, fx, deck: k, src: srcName(d), fxName: d.jam.randomFx ? "random effect" : fxLabel(d) };
+  }
+  async function jamFill(k) {
+    const j = jams[k];
+    if (j.filling) return;
+    j.filling = true;
+    try {
+      while (j.on && j.queue.length < 2) {
+        const t = await jamMake(k);
+        if (!j.on) break;
+        j.queue.push(t);
+        drawJam(k);
+        if (j.waiting) { j.waiting = false; jamNext(k); }
+      }
+    } catch (e) { toast((k ? "Voice B: " : "Voice A: ") + (e.message || e), true); jamStop(k); }
+    finally { j.filling = false; }
+  }
+  function jamNext(k) {
+    const j = jams[k];
+    if (!j.on) return;
+    const t = j.queue.shift();
+    if (!t) { j.waiting = true; j.now = null; drawJam(k); return; }
+    j.now = t;
+    addTake(t);
+    if (isOpen() && st.cur === k) drawWave(t.data);
+    j.player = playData(t.data, () => {
+      j.player = null;
+      if (!j.on) return;
+      j.timer = setTimeout(() => jamNext(k), st.decks[k].jam.gap * 1000);
+    });
+    drawJam(k);
+    jamFill(k);
+  }
+  function jamStart(k) {
+    const j = jams[k];
+    if (j.on) return;
+    audioCtx();
+    j.on = true; j.queue = []; j.waiting = true;
+    drawJam(k); jamFill(k);
+  }
+  function jamStop(k) {
+    const j = jams[k];
+    j.on = false; j.queue = []; j.waiting = false; clearTimeout(j.timer);
+    if (j.player) j.player.pause();
+    j.now = null; drawJam(k);
+  }
+  function drawJam(k) {
+    if (!el) return;
+    const j = jams[k];
+    el.querySelectorAll(`[data-jamtab="${k}"]`).forEach((b) => b.classList.toggle("live", j.on));
+    const box = $(`#sfxJam${k}`, el);
+    if (!box) return;
+    const btn = $(".sfx-jambtn", box);
+    btn.textContent = j.on ? "■ Stop" : "▶ Start";
+    btn.classList.toggle("danger", j.on); btn.classList.toggle("primary", !j.on);
+    const now = $(".sfx-now", box);
+    now.innerHTML = j.on ? (j.now ? `<b>Now:</b> ${j.now.emoji} ${esc(j.now.label)} <span class="faint">· ${esc(j.now.fxName || "no effect")}</span>` : `<span class="spin"></span> Making the first ones…`) +
+      (j.on ? ` <span class="faint">· ${j.queue.length} ready</span>` : "") : `<span class="faint">Plays random sounds${st.decks[k].jam.randomFx ? " with random effects" : ""}, one after another. The next ones are made while one plays.</span>`;
+    const keep = $(".sfx-keep", box); if (keep) keep.disabled = !j.now;
+  }
+
   // ---------- the board ----------
-  let el = null, lastPlay = null;
+  let el = null, lastPlay = null, clipsLoaded = false;
   function isOpen() { return !!(el && !el.hidden); }
   function toggle(on) {
     const main = $("#page-chat .chat-main");
@@ -493,52 +822,95 @@ const SFX = (() => {
     for (const s of ["#chatScroll", ".chat-input"]) { const x = $(s, main); if (x) x.hidden = on; }
     const cb = $("#castBar"); if (cb && on) cb.hidden = true; else if (!on && typeof drawCast === "function") drawCast();
     const b = $("#chatSfxBtn"); if (b) b.classList.toggle("on", on);
-    if (on) { stopReading(); draw(); }
+    if (on) {
+      stopReading();
+      if (!clipsLoaded) { clipsLoaded = true; loadClips().then(draw); }
+      draw();
+    }   // decks keep playing when the board is closed (until Stop)
   }
   function srcOptions() {
     const my = mynahVoices().map((n) => `<option value="mynah:${esc(n)}">🐦 ${esc(n)}</option>`).join("");
     const win = voice.winVoices.map((v) => `<option value="win:${esc(v.name)}">${esc(v.name.replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, ""))}</option>`).join("");
-    return `<option value="synth">🎛 Built-in synth (instant, no voice needed)</option>` + (my ? `<optgroup label="Your voices (Mynah)">${my}</optgroup>` : "") + (win ? `<optgroup label="Windows voices">${win}</optgroup>` : "");
+    return `<option value="synth">🎛 Built-in synth (instant)</option><option value="rec">🎙 Your recordings and files</option>` + (my ? `<optgroup label="Your voices (Mynah)">${my}</optgroup>` : "") + (win ? `<optgroup label="Windows voices">${win}</optgroup>` : "");
   }
-  const rng1 = (k, label, min, max, step, value, fmt) =>
-    `<label class="sfx-sl"><span>${label}</span><input type="range" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${value}"><b data-v="${k}">${fmt ? fmt(+value) : Math.round(value * 100) + "%"}</b></label>`;
+  const slider = (k, label, min, max, step, value, fmt) =>
+    `<label class="sfx-sl"><span>${label}</span><input type="range" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${value}"><b data-v="${k}">${fmt(+value)}</b></label>`;
+  const FMT = {
+    intensity: (x) => (x < 0.35 ? "soft" : x < 0.7 ? "medium" : "extreme"), length: (x) => x.toFixed(2) + "×", variation: (x) => (x < 0.05 ? "same every time" : pc(x)),
+    "s.pitch": (x) => Math.round(x) + " Hz", "s.size": (x) => (x < 0.9 ? "big" : x > 1.2 ? "small" : "normal"), "s.rough": pc, "s.breath": pc,
+    "jam.wild": (x) => (x < 0.25 ? "subtle" : x < 0.6 ? "varied" : "wild"), "jam.gap": (x) => x.toFixed(1) + " s",
+  };
+  for (const [k, , , , , f] of ALLSL) FMT["fx." + k] = f;
+  function padsHTML(d) {
+    if (d.src === "rec") {
+      const list = clips.map((c, i) => `<button class="sfx-pad" data-clip="${esc(c.id)}" title="${esc(c.name)}: click to play it with this deck's effect (key ${(KEYS[i] || "").toUpperCase()}). Right-click to rename or delete."><span class="e">🎙</span><span class="l">${esc(c.name)}</span><kbd>${(KEYS[i] || "").toUpperCase()}</kbd></button>`).join("");
+      return `<div class="sfx-group"><div class="sfx-gt">Your recordings and files</div>
+        <div class="row wrap" style="gap:8px;margin-bottom:10px"><button class="btn sm primary" id="sfxRec">🎙 Record</button><button class="btn sm" id="sfxAddFile">📂 Add sound files</button><input type="file" id="sfxFileIn" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac" multiple hidden>
+          <span class="small muted">Do the grunt, laugh or yell yourself, then make it an orc, a robot, a crowd… You can also drop sound files here.</span></div>
+        <div class="sfx-pads">${list || `<div class="small faint">Nothing yet.</div>`}</div></div>`;
+    }
+    const groups = [...new Set(SOUNDS.map((s) => s.group))];
+    return groups.map((g) => `<div class="sfx-group"><div class="sfx-gt">${esc(g)}</div><div class="sfx-pads">${SOUNDS.filter((s) => s.group === g).map((s) =>
+      `<button class="sfx-pad" data-snd="${s.id}" title="${esc(s.label)}: click for a new take (key ${s.key.toUpperCase()}). Shift+click: always a fresh take from a speaking voice."><span class="e">${s.emoji}</span><span class="l">${esc(s.label)}</span><kbd>${s.key.toUpperCase()}</kbd></button>`).join("")}</div></div>`).join("");
+  }
+  function presetsHTML(d) {
+    const groups = [...new Set(Object.values(PRESETS).map((p) => p[1]).filter(Boolean))];
+    const chip = (k, n) => `<button class="chip ${d.preset === k ? "on" : ""}" data-preset="${k}">${esc(n)}</button>`;
+    return `<div class="sfx-presets"><div class="chips">${chip("none", "None")}<button class="chip" id="sfxRandFx" title="A random effect">🎲 Random</button></div>` +
+      groups.map((g) => `<div class="sfx-pg"><span>${esc(g)}</span><div class="chips">${Object.entries(PRESETS).filter(([, p]) => p[1] === g).map(([k, p]) => chip(k, p[0])).join("")}</div></div>`).join("") +
+      (Object.keys(custom).length ? `<div class="sfx-pg"><span>Yours</span><div class="chips">${Object.keys(custom).map((n) => `<button class="chip ${d.preset === "custom:" + n ? "on" : ""}" data-preset="custom:${esc(n)}" title="Your effect. Right-click to delete.">★ ${esc(n)}</button>`).join("")}</div></div>` : "") + `</div>`;
+  }
   function draw() {
     if (!el) return;
-    const groups = [...new Set(SOUNDS.map((s) => s.group))];
-    const pads = groups.map((g) => `<div class="sfx-group"><div class="sfx-gt">${esc(g)}</div><div class="sfx-pads">${SOUNDS.filter((s) => s.group === g).map((s) =>
-      `<button class="sfx-pad" data-snd="${s.id}" title="${esc(s.label)}: click for a new take (key ${s.key.toUpperCase()}). Shift+click: always a fresh take from a speaking voice."><span class="e">${s.emoji}</span><span class="l">${esc(s.label)}</span><kbd>${s.key.toUpperCase()}</kbd></button>`).join("")}</div></div>`).join("");
-    const presets = Object.entries(PRESETS).map(([k, [n]]) => `<button class="chip ${st.preset === k ? "on" : ""}" data-preset="${k}">${esc(n)}</button>`).join("") +
-      Object.keys(custom).map((n) => `<button class="chip ${st.preset === "custom:" + n ? "on" : ""}" data-preset="custom:${esc(n)}" title="Your effect. Right-click to delete.">★ ${esc(n)}</button>`).join("");
-    const voices = Object.entries(VOICES).map(([k, v]) => `<button class="chip ${st.voice === k ? "on" : ""}" data-voice="${k}">${esc(v.label)}</button>`).join("");
+    const d = D(), k = st.cur, f = d.fx;
+    const voices = Object.entries(VOICES).map(([vk, v]) => `<button class="chip ${d.voice === vk ? "on" : ""}" data-voice="${vk}">${esc(v.label)}</button>`).join("");
     const chars = (chat.chars || []).map((c) => `<option value="char:${esc(c.id)}">${esc(c.emoji || "🎭")} ${esc(c.name)}</option>`).join("");
     const vlist = mynahVoices().map((n) => `<option value="voice:mynah:${esc(n)}">🐦 ${esc(n)} (any chat)</option>`).join("") +
       voice.winVoices.map((v) => `<option value="voice:win:${esc(v.name)}">${esc(v.name.replace(/^Microsoft\s+/, "").replace(/\s*-\s*.*$/, ""))} (any chat)</option>`).join("");
+    const my = mynahVoices();
+    const revoiceBox = my.length ? `<label class="sfx-sl" style="grid-template-columns:64px 1fr" title="Mynah's voice changer turns the sound into one of your cloned voices: the most realistic option. ${canRevoice() ? "" : "Needs Mynah 1.7.1 (Settings → Voice → Update Mynah)."}"><span>Re-voice</span>
+        <select id="sfxRevoice" ${canRevoice() ? "" : "disabled"}><option value="">Off</option>${my.map((n) => `<option value="${esc(n)}">🐦 as ${esc(n)}</option>`).join("")}</select></label>
+        ${canRevoice() ? `<div class="small faint">Real human sound: Mynah turns each take into your voice. Slower (a second or two a take).</div>` : `<div class="small faint">Update Mynah to 1.7.1 to turn takes into your cloned voices.</div>`}` : "";
+    const groups = [...new Set(SOUNDS.map((s) => s.group))];
     el.innerHTML = `
-      <div class="sfx-head"><b>🎭 Sound board</b><span class="small muted">Grunts, laughs, yells… for your game. Click a pad or press its key.</span><span class="spacer"></span>
-        <label class="small muted">Voice <select id="sfxSrc">${srcOptions()}</select></label>
-        <button class="btn sm" id="sfxBack">✕ Back to chat</button></div>
+      <div class="sfx-head"><b>🎭 Sound board</b>
+        <div class="seg sfx-tabs">${[0, 1].map((i) => `<button data-tab="${i}" data-jamtab="${i}" class="${i === k ? "on" : ""} ${jams[i].on ? "live" : ""}">Voice ${"AB"[i]} <span class="small">· ${esc(srcName(st.decks[i]))}${fxLabel(st.decks[i]) ? " · " + esc(fxLabel(st.decks[i])) : ""}</span></button>`).join("")}</div>
+        <span class="spacer"></span><button class="btn sm" id="sfxStopAll" title="Stop both decks (Esc)">■ Stop all</button><button class="btn sm" id="sfxBack">✕ Back to chat</button></div>
       <div class="sfx-body">
-        <div class="sfx-left">${pads}
-          <div class="sfx-say" ${st.src === "synth" ? "hidden" : ""}><input id="sfxText" placeholder="Or type any sound for this voice to say, e.g. Hrrraaagh!"><button class="btn sm" id="sfxSay">▶ Say it</button></div>
+        <div class="sfx-left">
+          <div class="sfx-jam" id="sfxJam${k}">
+            <button class="btn sfx-jambtn primary">▶ Start</button>
+            <div class="sfx-jamopts">
+              <label class="small muted">Sounds <select id="sfxJamGroup" ${d.src === "rec" ? "disabled" : ""}><option value="all">All</option>${groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("")}<option value="last">Only the last pad I clicked</option></select></label>
+              <label class="row small" style="gap:6px"><input type="checkbox" id="sfxJamFx" ${d.jam.randomFx ? "checked" : ""}> Random effects</label>
+              ${slider("jam.wild", "How wild", 0, 1, 0.05, d.jam.wild, FMT["jam.wild"])}
+              ${slider("jam.gap", "Gap", 0, 3, 0.1, d.jam.gap, FMT["jam.gap"])}
+            </div>
+            <div class="sfx-now"></div>
+            <button class="btn sm sfx-keep" title="Put the effect of the sound playing now on this deck's sliders">🎚 Keep this effect</button>
+          </div>
+          <div class="small muted" style="margin:2px 0 10px">Both decks can play at once: start Voice A, switch to Voice B and start it too.</div>
+          ${padsHTML(d)}
+          <div class="sfx-say" ${d.src === "synth" || d.src === "rec" ? "hidden" : ""}><input id="sfxText" placeholder="Or type any sound for this voice to say, e.g. Hrrraaagh!"><button class="btn sm" id="sfxSay">▶ Say it</button></div>
           <canvas id="sfxWave" height="70"></canvas>
           <div class="sfx-takes" id="sfxTakes"></div>
         </div>
         <div class="sfx-right">
-          <div class="sfx-box"><div class="sfx-bt">How it's said</div>
-            ${rng1("intensity", "Intensity", 0, 1, 0.05, st.intensity, (v) => (v < 0.35 ? "soft" : v < 0.7 ? "medium" : "extreme"))}
-            ${rng1("length", "Length", 0.5, 2, 0.05, st.length, (v) => v.toFixed(2) + "×")}
-            ${rng1("variation", "Variation", 0, 1, 0.05, st.variation, (v) => (v < 0.05 ? "same every time" : Math.round(v * 100) + "%"))}
+          <div class="sfx-box"><div class="sfx-bt">Voice ${"AB"[k]}</div>
+            <select id="sfxSrc" style="width:100%">${srcOptions()}</select>
+            <div ${d.src === "synth" ? "" : "hidden"} style="margin-top:8px"><div class="chips" style="margin-bottom:8px">${voices}</div>
+              ${slider("s.pitch", "Pitch", 50, 500, 1, d.synth.pitch, FMT["s.pitch"])}${slider("s.size", "Body", 0.65, 1.5, 0.01, d.synth.size, FMT["s.size"])}
+              ${slider("s.rough", "Rough", 0, 1, 0.05, d.synth.rough, pc)}${slider("s.breath", "Breathy", 0, 1, 0.05, d.synth.breath, pc)}</div>
+            <div style="margin-top:6px">${slider("intensity", "Intensity", 0, 1, 0.05, d.intensity, FMT.intensity)}${slider("length", "Length", 0.5, 2, 0.05, d.length, FMT.length)}${slider("variation", "Variation", 0, 1, 0.05, d.variation, FMT.variation)}</div>
+            ${revoiceBox}
           </div>
-          <div class="sfx-box" ${st.src === "synth" ? "" : "hidden"}><div class="sfx-bt">Synth voice</div><div class="chips" style="margin-bottom:8px">${voices}</div>
-            ${rng1("s.pitch", "Pitch", 50, 500, 1, st.synth.pitch, (v) => Math.round(v) + " Hz")}
-            ${rng1("s.size", "Body", 0.65, 1.5, 0.01, st.synth.size, (v) => (v < 0.9 ? "big" : v > 1.2 ? "small" : "normal"))}
-            ${rng1("s.rough", "Rough", 0, 1, 0.05, st.synth.rough)}
-            ${rng1("s.breath", "Breathy", 0, 1, 0.05, st.synth.breath)}
-          </div>
-          <div class="sfx-box"><div class="sfx-bt">Effects <span class="spacer"></span><button class="link small" id="sfxSaveFx">★ Save effect</button></div>
-            <div class="chips" style="margin-bottom:8px">${presets}</div>
-            ${SLIDERS.map(([k, l, a, b, s, f]) => rng1("fx." + k, l, a, b, s, st.fx[k], f)).join("")}
-            <label class="row small" style="gap:8px;margin-top:4px"><input type="checkbox" id="sfxRev" ${st.fx.reverse ? "checked" : ""}> Backwards</label>
+          <div class="sfx-box"><div class="sfx-bt">Effects <span class="spacer"></span><button class="link small" id="sfxResetFx">Reset</button>&nbsp;·&nbsp;<button class="link small" id="sfxSaveFx">★ Save</button></div>
+            ${presetsHTML(d)}
+            ${Object.entries(SL).map(([g, list]) => `<div class="sfx-sub">${g}</div>` + list.map(([kk, l, a, b, s, fm]) => slider("fx." + kk, l, a, b, s, f[kk], fm)).join("") +
+              (g === "Voice" ? `<label class="row small" style="gap:8px;margin:2px 0 0 72px"><input type="checkbox" id="sfxBreath" ${f.breath ? "checked" : ""}> Breath in before</label>` : "") +
+              (g === "Space" ? `<label class="sfx-sl" style="grid-template-columns:64px 1fr"><span>Place</span><select id="sfxRoom">${Object.entries(ROOMS).map(([rk, r]) => `<option value="${rk}">${esc(r[0])}</option>`).join("")}</select></label>
+                <label class="sfx-sl" style="grid-template-columns:64px 1fr"><span>Speaker</span><select id="sfxSpeaker">${Object.entries(SPEAKERS).map(([sk, n]) => `<option value="${sk}">${esc(n)}</option>`).join("")}</select></label>` : "") +
+              (g === "Mix" ? `<label class="row small" style="gap:8px;margin:2px 0 0 72px"><input type="checkbox" id="sfxRev" ${f.reverse ? "checked" : ""}> Backwards</label>` : "")).join("")}
           </div>
           <div class="sfx-box"><div class="sfx-bt">Save</div>
             <label class="small muted">Pack name (folder and file names)<input id="sfxPack" value="${esc(st.pack)}"></label>
@@ -546,44 +918,63 @@ const SFX = (() => {
             <div class="small faint" style="margin-top:6px">WAV files go to Documents\\Game Voice Sounds.</div>
           </div>
           <div class="sfx-box"><div class="sfx-bt">Use in chat</div>
-            <div class="small muted">Put this effect on a character's voice (or a voice in every chat) when replies are read aloud.</div>
+            <div class="small muted">Put Voice ${"AB"[k]}'s effect on a character's voice (or a voice in every chat) when replies are read aloud.</div>
             <div class="row" style="gap:6px;margin-top:6px"><select id="sfxUseOn" style="flex:1"><option value="">Pick a character or voice…</option>${chars}${vlist}</select><button class="btn sm" id="sfxUse">Use</button></div>
-            <label class="row small" style="gap:8px;margin-top:8px"><input type="checkbox" class="sw" id="sfxGame" ${gameSoundsOn() ? "checked" : ""}> Game sounds in replies: [grunt] [yell] [scream]…</label>
+            <label class="row small" style="gap:8px;margin-top:8px"><input type="checkbox" id="sfxGame" ${gameSoundsOn() ? "checked" : ""}> Game sounds in replies: [grunt] [yell] [scream]…</label>
             <label class="small muted" style="display:block;margin-top:6px">Chat sounds are made with
               <select id="sfxChatSrc"><option value="voice">the character's own 🐦 voice, when it has one</option><option value="synth">the built-in synth</option></select></label>
           </div>
         </div>
       </div>`;
-    $("#sfxSrc", el).value = st.src;
-    if ($("#sfxSrc", el).value !== st.src) { st.src = "synth"; $("#sfxSrc", el).value = "synth"; }
+    const ss = $("#sfxSrc", el); ss.value = d.src; if (ss.value !== d.src) { d.src = "synth"; ss.value = "synth"; }
+    $("#sfxRoom", el).value = f.room; $("#sfxSpeaker", el).value = f.speaker;
+    $("#sfxJamGroup", el).value = d.jam.group;
+    const rvs = $("#sfxRevoice", el); if (rvs) rvs.value = d.revoice || "";
     $("#sfxChatSrc", el).value = st.chatSrc;
     wire();
+    drawJam(0); drawJam(1);
     drawTakes(); drawWave(takes[0] && takes[0].data);
   }
-  function setPreset(k) {
-    st.preset = k;
-    if (k.startsWith("custom:")) st.fx = { ...FX0, ...custom[k.slice(7)] };
-    else st.fx = { ...FX0, ...(PRESETS[k] || PRESETS.none)[1] };
+  function setPreset(key) {
+    const d = D();
+    d.preset = key;
+    d.fx = key.startsWith("custom:") ? fixFx(custom[key.slice(7)]) : fixFx((PRESETS[key] || PRESETS.none)[2]);
     save(); draw();
   }
+  function fxChanged() { const d = D(); d.preset = "custom"; el.querySelectorAll("[data-preset]").forEach((c) => c.classList.remove("on")); save(); }
   function wire() {
+    const d = D();
     $("#sfxBack", el).onclick = () => toggle(false);
+    $("#sfxStopAll", el).onclick = () => { jamStop(0); jamStop(1); if (lastPlay) lastPlay.pause(); };
+    el.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { st.cur = +b.dataset.tab; save(); draw(); }));
+    $(".sfx-jambtn", el).onclick = () => (jams[st.cur].on ? jamStop(st.cur) : jamStart(st.cur));
+    $(".sfx-keep", el).onclick = () => {
+      const t = jams[st.cur].now; if (!t) return;
+      d.fx = fixFx(t.fx); d.preset = "custom"; d.jam.randomFx = false; save(); draw();
+      toast("Kept that effect on Voice " + "AB"[st.cur] + ". Random effects are off now, so you hear it on every sound");
+    };
+    $("#sfxJamGroup", el).onchange = (e) => { d.jam.group = e.target.value; save(); };
+    $("#sfxJamFx", el).onchange = (e) => { d.jam.randomFx = e.target.checked; save(); drawJam(st.cur); };
     $("#sfxSrc", el).onchange = (e) => {
-      st.src = e.target.value; save();
-      if (st.src.startsWith("mynah:")) voiceReady(st.src).then((ok) => ok && warmVoice(st.src));
+      d.src = e.target.value; save();
+      if (d.src.startsWith("mynah:")) voiceReady(d.src).then((ok) => ok && warmVoice(d.src));
       draw();
     };
-    el.querySelectorAll(".sfx-pad").forEach((b) => (b.onclick = (e) => fire(b.dataset.snd, e.shiftKey)));
+    const rvs = $("#sfxRevoice", el);
+    if (rvs) rvs.onchange = (e) => { d.revoice = e.target.value; save(); if (d.revoice) voiceReady("mynah:" + d.revoice); };
+    el.querySelectorAll(".sfx-pad[data-snd]").forEach((b) => (b.onclick = (e) => fire(b.dataset.snd, e.shiftKey)));
+    el.querySelectorAll(".sfx-pad[data-clip]").forEach((b) => {
+      b.onclick = () => fireClip(b.dataset.clip);
+      b.oncontextmenu = (e) => { e.preventDefault(); clipMenu(b.dataset.clip); };
+    });
     el.querySelectorAll("input[type=range]").forEach((inp) => (inp.oninput = () => {
       const k = inp.dataset.k, v = +inp.value;
-      if (k.startsWith("fx.")) { st.fx[k.slice(3)] = v; if (st.preset !== "custom") st.preset = "custom"; el.querySelectorAll("[data-preset]").forEach((c) => c.classList.remove("on")); }
-      else if (k.startsWith("s.")) { st.synth[k.slice(2)] = v; st.voice = ""; el.querySelectorAll("[data-voice]").forEach((c) => c.classList.remove("on")); }
-      else st[k] = v;
-      const sl = SLIDERS.find((x) => "fx." + x[0] === k), lab = $(`[data-v="${k}"]`, el);
-      const fmts = { intensity: (x) => (x < 0.35 ? "soft" : x < 0.7 ? "medium" : "extreme"), length: (x) => x.toFixed(2) + "×", variation: (x) => (x < 0.05 ? "same every time" : Math.round(x * 100) + "%"),
-        "s.pitch": (x) => Math.round(x) + " Hz", "s.size": (x) => (x < 0.9 ? "big" : x > 1.2 ? "small" : "normal") };
-      const f = (sl && sl[5]) || fmts[k];
-      if (lab) lab.textContent = f ? f(v) : Math.round(v * 100) + "%";
+      if (k.startsWith("fx.")) { d.fx[k.slice(3)] = v; fxChanged(); }
+      else if (k.startsWith("s.")) { d.synth[k.slice(2)] = v; d.voice = ""; el.querySelectorAll("[data-voice]").forEach((c) => c.classList.remove("on")); }
+      else if (k.startsWith("jam.")) d.jam[k.slice(4)] = v;
+      else d[k] = v;
+      const lab = $(`[data-v="${k}"]`, el);
+      if (lab) lab.textContent = (FMT[k] || pc)(v);
       save();
     }));
     el.querySelectorAll("[data-preset]").forEach((b) => {
@@ -591,16 +982,21 @@ const SFX = (() => {
       if (b.dataset.preset.startsWith("custom:")) b.oncontextmenu = async (e) => {
         e.preventDefault();
         const n = b.dataset.preset.slice(7);
-        if (await confirmBox(`Delete the effect "${n}"?`, "Characters already using it keep it.", "Delete", true)) { delete custom[n]; saveCustom(); if (st.preset === "custom:" + n) st.preset = "custom"; save(); }
+        if (await confirmBox(`Delete the effect "${n}"?`, "Characters already using it keep it.", "Delete", true)) { delete custom[n]; saveCustom(); st.decks.forEach((x) => { if (x.preset === "custom:" + n) x.preset = "custom"; }); save(); }
         draw();
       };
     });
-    el.querySelectorAll("[data-voice]").forEach((b) => (b.onclick = () => { st.voice = b.dataset.voice; st.synth = { ...VOICES[st.voice] }; save(); draw(); }));
-    $("#sfxRev", el).onchange = (e) => { st.fx.reverse = e.target.checked; save(); };
+    $("#sfxRandFx", el).onclick = () => { d.fx = randomFx(FX0, 0.8); d.preset = "custom"; save(); draw(); fire(d.last || "grunt"); };
+    $("#sfxResetFx", el).onclick = () => setPreset("none");
+    el.querySelectorAll("[data-voice]").forEach((b) => (b.onclick = () => { d.voice = b.dataset.voice; d.synth = { ...VOICES[d.voice] }; save(); draw(); }));
+    $("#sfxBreath", el).onchange = (e) => { d.fx.breath = e.target.checked; fxChanged(); };
+    $("#sfxRev", el).onchange = (e) => { d.fx.reverse = e.target.checked; fxChanged(); };
+    $("#sfxRoom", el).onchange = (e) => { d.fx.room = e.target.value; if (d.fx.reverb < 0.05) { d.fx.reverb = 0.4; } fxChanged(); draw(); };
+    $("#sfxSpeaker", el).onchange = (e) => { d.fx.speaker = e.target.value; fxChanged(); };
     $("#sfxSaveFx", el).onclick = () => {
-      modal(`<h2>Save this effect</h2><p>Give it a name. It shows up with the other effects, and in the character editor.</p><input id="mFxName" placeholder="e.g. Cave troll" style="width:100%" value="${esc(st.preset.startsWith("custom:") ? st.preset.slice(7) : "")}">
+      modal(`<h2>Save this effect</h2><p>Give it a name. It shows up with the other effects, and in the character editor.</p><input id="mFxName" placeholder="e.g. Cave troll" style="width:100%" value="${esc(d.preset.startsWith("custom:") ? d.preset.slice(7) : "")}">
         <div class="actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="mFxOk">Save</button></div>`, (close) => {
-        const ok = () => { const n = $("#mFxName").value.trim().slice(0, 40); if (!n) return; custom[n] = { ...st.fx }; saveCustom(); st.preset = "custom:" + n; save(); close(); draw(); toast("Saved the effect " + n); };
+        const ok = () => { const n = $("#mFxName").value.trim().slice(0, 40); if (!n) return; custom[n] = { ...d.fx }; saveCustom(); d.preset = "custom:" + n; save(); close(); draw(); toast("Saved the effect " + n); };
         $("#mFxOk").onclick = ok; $("#mFxName").onkeydown = (e) => { if (e.key === "Enter") ok(); }; $("#mFxName").focus();
       });
     };
@@ -612,12 +1008,66 @@ const SFX = (() => {
     $("#sfxUse", el).onclick = useInChat;
     $("#sfxGame", el).onchange = async (e) => { const o = { ...chatOpts(), gameSounds: e.target.checked }; if (e.target.checked) o.noSounds = false; const r = await act("chat-options", { options: o }); if (r && S && S.config) S.config.chatOptions = r; };
     $("#sfxChatSrc", el).onchange = (e) => { st.chatSrc = e.target.value; save(); };
+    // recordings
+    const rb = $("#sfxRec", el);
+    if (rb) rb.onclick = () => recordDialog();
+    const af = $("#sfxAddFile", el);
+    if (af) { af.onclick = () => $("#sfxFileIn", el).click(); $("#sfxFileIn", el).onchange = (e) => { addFiles([...e.target.files]); e.target.value = ""; }; }
+    el.ondragover = (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); el.classList.add("drop"); } };
+    el.ondragleave = (e) => { if (e.target === el) el.classList.remove("drop"); };
+    el.ondrop = (e) => { e.preventDefault(); el.classList.remove("drop"); const fs = [...(e.dataTransfer.files || [])].filter((f) => /^audio\//.test(f.type) || /\.(wav|mp3|ogg|m4a|flac|aac|webm)$/i.test(f.name)); if (fs.length) addFiles(fs); };
   }
-  function currentFx() { const f = { ...st.fx, preset: st.preset.startsWith("custom:") ? st.preset.slice(7) : st.preset === "custom" ? "custom" : st.preset }; return f; }
+  async function addFiles(files) {
+    let n = 0;
+    for (const f of files) {
+      try { await addClip(f.name.replace(/\.[^.]+$/, ""), await decodeMono(await f.arrayBuffer())); n++; }
+      catch { toast(`Couldn't read ${f.name} as sound`, true); }
+    }
+    if (n) { D().src = "rec"; save(); draw(); toast(`Added ${n} sound${n > 1 ? "s" : ""}`); }
+  }
+  function recordDialog() {
+    let rec = null, stream = null, chunks = [], t0 = 0, tick = 0;
+    modal(`<h2>🎙 Record a sound</h2><p>Grunt, laugh, yell… anything. Effects, variation and re-voicing are added afterwards.</p>
+      <label class="small muted">Name <input id="mRecName" value="${esc("Take " + (clips.length + 1))}" style="width:100%"></label>
+      <div class="sfx-recstate" id="mRecState">Press Record, make the sound, then Stop.</div>
+      <div class="actions"><button class="btn" data-close>Close</button><button class="btn primary" id="mRecGo">● Record</button></div>`, (close) => {
+      const go = $("#mRecGo"), stEl = $("#mRecState");
+      const finish = () => { clearInterval(tick); if (stream) stream.getTracks().forEach((t) => t.stop()); };
+      $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => { if (rec && rec.state === "recording") { rec.onstop = null; rec.stop(); } finish(); }));
+      go.onclick = async () => {
+        if (rec && rec.state === "recording") { rec.stop(); return; }
+        try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false } }); }
+        catch { stEl.textContent = "The microphone isn't available (or wasn't allowed)."; return; }
+        chunks = []; rec = new MediaRecorder(stream);
+        rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        rec.onstop = async () => {
+          finish();
+          try {
+            const data = await decodeMono(await new Blob(chunks, { type: rec.mimeType }).arrayBuffer());
+            const c = await addClip($("#mRecName").value.trim() || "Take", data);
+            close(); D().src = "rec"; save(); draw();
+            playData(c.data);
+            toast("Saved the recording. Click it to play it through this deck's effect");
+          } catch (e) { stEl.textContent = "Couldn't use that recording: " + (e.message || e); go.textContent = "● Record"; }
+        };
+        rec.start(); t0 = Date.now(); go.textContent = "■ Stop"; go.classList.add("danger");
+        tick = setInterval(() => { stEl.innerHTML = `<span class="rec-dot"></span> Recording… ${((Date.now() - t0) / 1000).toFixed(1)} s`; if (Date.now() - t0 > 30000) rec.stop(); }, 100);
+      };
+    });
+  }
+  function clipMenu(id) {
+    const c = clips.find((x) => x.id === id); if (!c) return;
+    modal(`<h2>🎙 ${esc(c.name)}</h2><label class="small muted">Name <input id="mClipName" value="${esc(c.name)}" style="width:100%"></label>
+      <div class="actions"><button class="btn danger" id="mClipDel">Delete</button><span class="spacer"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="mClipOk">Save</button></div>`, (close) => {
+      $("#mClipOk").onclick = async () => { c.name = $("#mClipName").value.trim().slice(0, 40) || c.name; try { await dbDo("readwrite", (s) => s.put(c)); } catch {} close(); draw(); };
+      $("#mClipDel").onclick = async () => { await removeClip(id); close(); draw(); };
+    });
+  }
+  function currentFx(d) { return { ...d.fx, preset: d.preset.startsWith("custom:") ? d.preset.slice(7) : d.preset }; }
   async function useInChat() {
-    const v = $("#sfxUseOn", el).value;
+    const v = $("#sfxUseOn", el).value, d = D();
     if (!v) return toast("Pick a character or a voice first", true);
-    const f = currentFx(), none = st.preset === "none" || !(fxOn(f) || Math.abs(f.pitch) > 0.01 || Math.abs(f.volume - 1) > 0.02);
+    const f = currentFx(d), none = d.preset === "none" || !fxActive(f);
     if (v.startsWith("char:")) {
       const c = charById(v.slice(5));
       if (!c) return;
@@ -629,30 +1079,52 @@ const SFX = (() => {
       saveVoiceFx(); toast(none ? "That voice has no effect now" : "That voice uses this effect in every chat (characters with their own effect keep theirs)");
     }
   }
+  function addTake(t) {
+    takes.unshift({ ...t, at: Date.now() });
+    if (takes.length > 30) takes.pop();
+    drawTakes();
+  }
   const busy = new Set();
   async function fire(id, force, text) {
-    const pad = $(`.sfx-pad[data-snd="${id}"]`, el);
-    if (st.src !== "synth" && busy.has(id + (text || ""))) return;
-    if (st.src !== "synth") { busy.add(id + (text || "")); pad && pad.classList.add("busy"); }
+    const d = D(), k = st.cur, pad = el && $(`.sfx-pad[data-snd="${id}"]`, el);
+    const slow = d.src !== "synth" || (d.revoice && canRevoice());
+    const key = k + id + (text || "");
+    if (slow && busy.has(key)) return;
+    if (id !== "custom") d.last = id;
+    if (slow) { busy.add(key); pad && pad.classList.add("busy"); }
     try {
-      const d = await makeTake(id === "custom" ? "grunt" : id, { force, text });
+      const data = await makeTake(id === "custom" ? "grunt" : id, { force, text });
       if (pad) { pad.classList.add("hit"); setTimeout(() => pad.classList.remove("hit"), 160); }
-      lastPlay = playData(d);
+      lastPlay = playData(data);
       const s = byId[id] || { label: text || "Sound", emoji: "💬", id: "custom" };
-      takes.unshift({ id: s.id, label: s.label, emoji: s.emoji, data: d, src: srcName(), fx: fxName(), at: Date.now() });
-      if (takes.length > 16) takes.pop();
-      drawTakes(); drawWave(d);
+      addTake({ id: s.id, label: s.label, emoji: s.emoji, data, fx: { ...d.fx }, deck: k, src: srcName(d), fxName: fxLabel(d) });
+      drawWave(data);
     } catch (e) { toast(e.message || String(e), true); }
-    finally { busy.delete(id + (text || "")); pad && pad.classList.remove("busy"); }
+    finally { busy.delete(key); pad && pad.classList.remove("busy"); }
   }
-  const takeName = (t, i) => `${slug(st.pack)}_${slug(t.id === "custom" ? t.label : t.id)}${i ? "_" + String(i).padStart(2, "0") : ""}`;
+  async function fireClip(cid) {
+    const c = clips.find((x) => x.id === cid), d = D(), k = st.cur;
+    if (!c) return;
+    const pad = $(`.sfx-pad[data-clip="${cid}"]`, el);
+    pad && pad.classList.add("busy");
+    try {
+      const data = await makeTake("rec", { clip: c });
+      lastPlay = playData(data);
+      addTake({ id: "rec", label: c.name, emoji: "🎙", data, fx: { ...d.fx }, deck: k, src: "Recording", fxName: fxLabel(d) });
+      drawWave(data);
+    } catch (e) { toast(e.message || String(e), true); }
+    finally { pad && pad.classList.remove("busy"); }
+  }
+  const takeName = (t) => `${slug(st.pack)}_${slug(t.id === "custom" || t.id === "rec" ? t.label : t.id)}`;
   function drawTakes() {
     const box = el && $("#sfxTakes", el);
     if (!box) return;
     box.innerHTML = takes.length ? `<div class="sfx-gt">Takes (newest first)</div>` + takes.map((t, i) =>
-      `<div class="sfx-take"><button class="btn ghost sm" data-tp="${i}" title="Play">▶</button><span>${t.emoji} ${esc(t.label)} <span class="faint small">${esc(t.src)}${t.fx ? " · " + esc(t.fx) : ""} · ${(t.data.length / SR).toFixed(2)} s</span></span><span class="spacer"></span><button class="btn ghost sm" data-ts="${i}" title="Save as a WAV file">💾 Save</button></div>`).join("")
-      : `<div class="small faint" style="padding:10px 2px">Your takes show up here, ready to save as WAV files.</div>`;
+      `<div class="sfx-take"><button class="btn ghost sm" data-tp="${i}" title="Play">▶</button><span class="sfx-deckdot d${t.deck}">${"AB"[t.deck]}</span><span>${t.emoji} ${esc(t.label)} <span class="faint small">${esc(t.src)}${t.fxName ? " · " + esc(t.fxName) : ""} · ${(t.data.length / SR).toFixed(2)} s</span></span><span class="spacer"></span>
+        <button class="btn ghost sm" data-tk="${i}" title="Put this take's effect on Voice ${"AB"[st.cur]}">🎚 Use effect</button><button class="btn ghost sm" data-ts="${i}" title="Save as a WAV file">💾 Save</button></div>`).join("")
+      : `<div class="small faint" style="padding:10px 2px">Your takes show up here, ready to save as WAV files. Sounds from ▶ Start land here too, so you can save the good ones.</div>`;
     box.querySelectorAll("[data-tp]").forEach((b) => (b.onclick = () => { const t = takes[+b.dataset.tp]; lastPlay = playData(t.data); drawWave(t.data); }));
+    box.querySelectorAll("[data-tk]").forEach((b) => (b.onclick = () => { const t = takes[+b.dataset.tk], d = D(); d.fx = fixFx(t.fx); d.preset = "custom"; d.jam.randomFx = false; save(); draw(); toast(`Voice ${"AB"[st.cur]} now uses that effect`); }));
     box.querySelectorAll("[data-ts]").forEach((b) => (b.onclick = async () => {
       const t = takes[+b.dataset.ts];
       try { const r = await saveWav(t.data, takeName(t), st.pack); toast("Saved " + r.name); } catch (e) { toast(e.message, true); }
@@ -675,13 +1147,16 @@ const SFX = (() => {
     }
   }
   function packDialog() {
-    const groups = [...new Set(SOUNDS.map((s) => s.group))];
-    modal(`<h2>📦 Make a sound pack</h2>
-      <p>Several takes of each sound you pick, with this voice and these effects, saved as WAV files in <b>Documents\\Game Voice Sounds\\${esc(st.pack || "My game")}</b>.</p>
+    const d = D(), groups = [...new Set(SOUNDS.map((s) => s.group))];
+    const items = d.src === "rec" ? clips.map((c) => ({ id: c.id, label: c.name, emoji: "🎙", group: "Your recordings", on: true })) : SOUNDS.map((s) => ({ ...s, on: s.group === "Action" || s.group === "Yells" }));
+    const gs = d.src === "rec" ? ["Your recordings"] : groups;
+    modal(`<h2>📦 Make a sound pack with Voice ${"AB"[st.cur]}</h2>
+      <p>Several takes of each sound you pick, with this deck's voice and effect, saved as WAV files in <b>Documents\\Game Voice Sounds\\${esc(st.pack || "My game")}</b>.</p>
       <div class="row" style="gap:10px"><label class="small muted">Takes of each sound <input type="number" id="mPackN" min="1" max="12" value="4" style="width:70px"></label>
+        <label class="row small" style="gap:6px"><input type="checkbox" id="mPackRand"> A different random effect for each take</label>
         <span class="spacer"></span><button class="link small" id="mPackAll">All</button><button class="link small" id="mPackNone">None</button></div>
-      <div class="sfx-packlist">${groups.map((g) => `<div><div class="sfx-gt">${esc(g)}</div>${SOUNDS.filter((s) => s.group === g).map((s) => `<label class="row small" style="gap:6px"><input type="checkbox" data-pk="${s.id}" ${s.group === "Action" || s.group === "Yells" ? "checked" : ""}> ${s.emoji} ${esc(s.label)}</label>`).join("")}</div>`).join("")}</div>
-      ${st.src === "synth" ? "" : `<p class="small">With a speaking voice each take is made fresh, so this can take a while.</p>`}
+      <div class="sfx-packlist">${gs.map((g) => `<div><div class="sfx-gt">${esc(g)}</div>${items.filter((s) => s.group === g).map((s) => `<label class="row small" style="gap:6px"><input type="checkbox" data-pk="${esc(s.id)}" ${s.on ? "checked" : ""}> ${s.emoji} ${esc(s.label)}</label>`).join("")}</div>`).join("")}</div>
+      ${d.src === "synth" && !d.revoice ? "" : `<p class="small">Each take is made fresh by a voice, so this can take a while.</p>`}
       <div class="small" id="mPackProg"></div>
       <div class="actions"><button class="btn" data-close>Close</button><button class="btn primary" id="mPackGo">Make the pack</button></div>`, (close) => {
       $("#modalBox").classList.add("wide-ish");
@@ -692,18 +1167,20 @@ const SFX = (() => {
       $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => (stop = true)));
       $("#mPackGo").onclick = async () => {
         if (running) { stop = true; return; }
-        const ids = boxes().filter((b) => b.checked).map((b) => b.dataset.pk), n = clamp(+$("#mPackN").value || 4, 1, 12);
+        const ids = boxes().filter((b) => b.checked).map((b) => b.dataset.pk), n = clamp(+$("#mPackN").value || 4, 1, 12), rand = $("#mPackRand").checked;
         if (!ids.length) return toast("Pick at least one sound", true);
         running = true; $("#mPackGo").textContent = "Stop";
         const prog = $("#mPackProg"), total = ids.length * n;
-        let done = 0, dir = "";
+        let done = 0;
         try {
           for (const id of ids) for (let k = 1; k <= n; k++) {
             if (stop) throw new Error("stopped");
-            prog.textContent = `Making ${byId[id].label} ${k} of ${n}… (${done} of ${total} done)`;
-            const d = await makeTake(id, { force: true, variation: Math.max(st.variation, 0.25) });
-            const r = await saveWav(d, `${slug(st.pack)}_${id}_${String(k).padStart(2, "0")}`, st.pack);
-            dir = r.dir; done++;
+            const clip = d.src === "rec" ? clips.find((c) => c.id === id) : null;
+            const label = clip ? clip.name : byId[id].label;
+            prog.textContent = `Making ${label} ${k} of ${n}… (${done} of ${total} done)`;
+            const data = await makeTake(clip ? "rec" : id, { deck: d, clip, force: true, variation: Math.max(d.variation, 0.25), fx: rand ? randomFx(d.fx, 0.5) : d.fx });
+            await saveWav(data, `${slug(st.pack)}_${slug(clip ? clip.name : id)}_${String(k).padStart(2, "0")}`, st.pack);
+            done++;
           }
           prog.innerHTML = `✓ Saved ${done} sounds. <button class="link small" id="mPackOpen">Open the folder</button>`;
         } catch (e) {
@@ -711,24 +1188,27 @@ const SFX = (() => {
         }
         const o = $("#mPackOpen"); if (o) o.onclick = () => act("sfx-open", { pack: st.pack });
         running = false; stop = false; const g = $("#mPackGo"); if (g) g.textContent = "Make the pack";
-        void dir;
       };
     });
   }
-  // Pads on the keyboard while the board is open.
+  // Pads on the keyboard while the board is open. Esc stops everything.
   document.addEventListener("keydown", (e) => {
     if (!isOpen() || page !== "chat" || e.ctrlKey || e.metaKey || e.altKey || !$("#modal").hidden) return;
     if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
-    if (e.key === "Escape") { if (lastPlay) lastPlay.pause(); return; }
-    const s = SOUNDS.find((x) => x.key && x.key === e.key.toLowerCase());
-    if (s && !e.repeat) { e.preventDefault(); fire(s.id, e.shiftKey); }
+    if (e.key === "Escape") { jamStop(0); jamStop(1); if (lastPlay) lastPlay.pause(); return; }
+    if (e.key === " ") { e.preventDefault(); jams[st.cur].on ? jamStop(st.cur) : jamStart(st.cur); return; }
+    const key = e.key.toLowerCase(), i = KEYS.indexOf(key);
+    if (i < 0 || e.repeat) return;
+    if (D().src === "rec") { if (clips[i]) { e.preventDefault(); fireClip(clips[i].id); } return; }
+    const s = SOUNDS[i];
+    if (s) { e.preventDefault(); fire(s.id, e.shiftKey); }
   });
 
   // Character editor: the effect list.
   function fxOptions(cur) {
     const c = parseFx(cur), name = c ? c.preset || "custom" : "";
-    let html = `<option value="">No effect</option>` + Object.entries(PRESETS).filter(([k]) => k !== "none").map(([k, [n]]) => `<option value="${esc(JSON.stringify({ ...FX0, ...PRESETS[k][1], preset: k }))}">${esc(n)}</option>`).join("");
-    html += Object.entries(custom).map(([n, f]) => `<option value="${esc(JSON.stringify({ ...FX0, ...f, preset: n }))}">★ ${esc(n)}</option>`).join("");
+    let html = `<option value="">No effect</option>` + Object.entries(PRESETS).filter(([k]) => k !== "none").map(([k, p]) => `<option value="${esc(JSON.stringify({ ...fixFx(p[2]), preset: k }))}">${esc(p[1] + ": " + p[0])}</option>`).join("");
+    html += Object.entries(custom).map(([n, f]) => `<option value="${esc(JSON.stringify({ ...fixFx(f), preset: n }))}">★ ${esc(n)}</option>`).join("");
     if (c && !PRESETS[name] && !custom[name]) html += `<option value="${esc(JSON.stringify(c))}">${esc(name === "custom" ? "Custom (from the Sound board)" : name)}</option>`;
     return html;
   }
@@ -739,10 +1219,10 @@ const SFX = (() => {
     for (const o of sel.options) { const p = parseFx(o.value); if (p && (p.preset || "custom") === name) { sel.value = o.value; return; } }
   }
   async function preview(fxStr, sel) {
-    const f = parseFx(fxStr) || {};
-    const d = await makeTake("laugh", { src: "synth", synth: synthFor(sel), fx: f, variation: 0.2, intensity: 0.6, length: 1 });
+    const d = await makeTake("laugh", { deck: DECK0(), src: "synth", synth: synthFor(sel), fx: parseFx(fxStr) || {}, variation: 0.2, intensity: 0.6, length: 1, revoice: "" });
     playData(d);
   }
 
-  return { toggle, isOpen, draw, fxForItem, attachLive, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake, synth, RECIPES, VOICES, applyFx, wav };
+  return { toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+    synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();
